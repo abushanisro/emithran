@@ -1,0 +1,64 @@
+services:
+  cad-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mithran-cad-engine:dev
+    container_name: mithran-cad-engine-dev
+    restart: unless-stopped
+    ports:
+      - "5055:5055"
+    volumes:
+      - .:/app
+      - /app/__pycache__
+      - /app/.pytest_cache
+    env_file:
+      - ../.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "5055"
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+    command:
+      - bash
+      - -lc
+      - >-
+        source /opt/conda/etc/profile.d/conda.sh &&
+        conda activate cad-env &&
+        exec python dev_server.py
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5055/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      args:
+        BASE_IMAGE: mithran-cad-engine:dev
+    image: mithran-cad-engine:test
+    profiles: ["test"]
+    volumes:
+      - .:/app
+      - /app/__pycache__
+      - /app/.pytest_cache
+    env_file:
+      - ../.env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command:
+      - conda
+      - run
+      - --no-capture-output
+      - -n
+      - cad-env
+      - python
+      - -m
+      - pytest
+      - test
+      - -q

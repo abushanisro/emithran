@@ -1,0 +1,8 @@
+ARG BASE_IMAGE=mithran-cad-engine:dev
+FROM ${BASE_IMAGE}
+
+USER root
+COPY requirements-dev.txt ./
+RUN conda install -y -q -n cad-env -c conda-forge pip && conda clean -afy \
+    && conda run -n cad-env pip install --no-cache-dir -r requirements-dev.txt
+USER cad

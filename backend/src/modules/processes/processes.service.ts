@@ -1,0 +1,1702 @@
+import {
+  Injectable,
+  NotFoundException,
+  InternalServerErrorException,
+  BadRequestException,
+} from '@nestjs/common';
+import {
+  flattenMachiningLookupTable,
+  MACHINING_REFERENCE_SOURCE_VERSION,
+  pressBrakeMachinesTable,
+  strokeRateFactorTable,
+  turretMachinesTable,
+  variablesAsTable,
+  waterjetMachinesTable,
+  type ReferenceTablePayload,
+} from './reference-table-format';
+import { readWorkbook } from '../../common/heavy-work/heavy-work';
+import {
+  REFERENCE_DOMAINS,
+  REFERENCE_GROUP_DOMAIN,
+  type ReferenceDomain,
+} from './reference-domains';
+import {
+  machineSourceTable,
+  materialSourceTable,
+  type MaterialProperty,
+  type SourceTable,
+} from './source-tables';
+import { Logger } from '../../common/logger/logger.service';
+import { DatabaseService } from '../../common/database/database.service';
+import {
+  CreateProcessDto,
+  UpdateProcessDto,
+  QueryProcessesDto,
+  CreateReferenceTableDto,
+  CreateTableRowDto,
+  BulkUpdateTableRowsDto,
+} from './dto/processes.dto';
+import { ProcessResponseDto, ProcessListResponseDto } from './dto/process-response.dto';
+import {
+  getSmLookupBridgeEntries,
+  getAllSmLookupTableNames,
+  SM_LOOKUP_READONLY_COLUMNS,
+  SM_LOOKUP_READONLY_TABLES,
+} from './sm-lookup-bridge.config';
+import {
+  CreateProcessCalculatorMappingDto,
+  UpdateProcessCalculatorMappingDto,
+  QueryProcessCalculatorMappingsDto,
+  ProcessCalculatorMappingResponseDto,
+  ProcessCalculatorMappingListResponseDto,
+  ProcessTaxonomyHint,
+} from './dto/process-calculator-mapping.dto';
+import { orIlikeContains, quoteFilterValue } from '../../common/db/postgrest-filter';
+
+import type { CatalogueRow } from './process-catalogue-search';
+
+@Injectable()
+export class ProcessesService {
+  constructor(
+    private readonly databaseService: DatabaseService,
+    private readonly logger: Logger,
+  ) {}
+
+  private mapReferenceTableToResponse(row: any): any {
+    return {
+      id: row.id,
+      processId: row.process_id,
+      tableName: row.table_name,
+      tableDescription: row.table_description ?? undefined,
+      columnDefinitions: row.column_definitions,
+      displayOrder: row.display_order,
+      isEditable: row.is_editable,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      rows: (row.rows ?? []).map((r: any) => this.mapTableRowToResponse(r)),
+    };
+  }
+
+  private mapTableRowToResponse(row: any): any {
+    return {
+      id: row.id,
+      tableId: row.table_id,
+      rowData: row.row_data,
+      rowOrder: row.row_order,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private inferColumnLabel(name: string): string {
+    return name
+      .split('_')
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ');
+  }
+
+  async getSmLookupTables(
+    group: string,
+    route: string,
+    accessToken: string,
+  ): Promise<any[]> {
+    const domain = REFERENCE_GROUP_DOMAIN[group];
+    if (domain) return this.getStagedReferenceTables(domain, accessToken);
+    const entries = getSmLookupBridgeEntries(group, route);
+    if (entries.length === 0) return [];
+
+    const client = this.databaseService.getClient(accessToken);
+    const results = await Promise.all(
+      entries.map((entry, idx) =>
+        this.buildLiveSmLookupTablePayload(
+          client,
+          entry.table,
+          entry.displayName,
+          entry.description,
+          idx,
+          entry.filter,
+          entry.orderBy,
+          entry.keyPattern,
+        ),
+      ),
+    );
+
+    return results.filter((r): r is NonNullable<typeof r> => r != null);
+  }
+
+  private async getStagedReferenceTables(
+    domain: ReferenceDomain,
+    accessToken: string,
+  ): Promise<any[]> {
+    const { table, versions } = REFERENCE_DOMAINS[domain];
+    if (!versions) return [];
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from(table)
+      .select('key, source_version, notes, raw')
+      .eq('category', 'lookup_table')
+      .in('source_version', versions)
+      .order('key', { ascending: true });
+    if (error) {
+      this.logger.warn(
+        `reference lookups (${domain}): ${error.message}`,
+        'ProcessesService',
+      );
+      return [];
+    }
+    return (data ?? []).map((r: any, idx: number) => {
+      const rows: Record<string, unknown>[] = Array.isArray(r.raw?.rows)
+        ? r.raw.rows
+        : [];
+      const columns: string[] = Array.isArray(r.raw?.columns)
+        ? r.raw.columns
+        : rows[0]
+          ? Object.keys(rows[0])
+          : [];
+      const tableId = `staged:${r.source_version}:${r.key}`;
+      return {
+        id: tableId,
+        processId: '',
+        tableName: r.key,
+        tableDescription: r.notes ?? `Staged reference table (${r.source_version})`,
+        columnDefinitions: columns.map((c) => ({
+          name: c,
+          type: typeof rows[0]?.[c] === 'number' ? 'number' : 'text',
+          label: c,
+        })),
+        displayOrder: idx,
+        isEditable: false,
+        createdAt: '',
+        updatedAt: '',
+        rows: rows.map((row, rowIdx) => ({
+          id: `${tableId}:${rowIdx}`,
+          tableId,
+          rowData: row,
+          rowOrder: rowIdx,
+          createdAt: '',
+          updatedAt: '',
+        })),
+      };
+    });
+  }
+
+  private async buildLiveSmLookupTablePayload(
+    client: ReturnType<DatabaseService['getClient']>,
+    table: string,
+    displayName: string,
+    description: string,
+    idx: number,
+    filter?: { column: string; values: string[] },
+    orderBy?: string,
+    keyPattern?: string,
+  ): Promise<any | null> {
+    let query = client.from(table).select('*');
+    if (filter) query = query.in(filter.column, filter.values);
+    if (keyPattern) {
+      const patterns = keyPattern.split(',');
+      query = query.or(patterns.map((p) => `key.ilike.${quoteFilterValue(p)}`).join(','));
+      query = query.order('key', { ascending: true }).limit(300);
+    } else if (orderBy) {
+      for (const col of orderBy.split(',')) query = query.order(col, { ascending: true });
+    }
+    const { data, error } = await query;
+    if (error) {
+      this.logger.warn(
+        `sm-lookup-bridge: failed to read ${table}: ${error.message}`,
+        'ProcessesService',
+      );
+      return null;
+    }
+
+    const rows = data ?? [];
+    const excludedCols = new Set(['id', 'created_at', 'updated_at']);
+    if (table === 'sm_reference_data') excludedCols.add('raw');
+    const sampleRow = rows[0] ?? {};
+    const columnDefinitions = Object.keys(sampleRow)
+      .filter((c) => !excludedCols.has(c))
+      .map((c) => ({
+        name: c,
+        type: typeof sampleRow[c] === 'number' ? 'number' : 'text',
+        label: this.inferColumnLabel(c),
+      }));
+
+    return {
+      id: `live:${table}`,
+      processId: '',
+      tableName: displayName,
+      tableDescription: description,
+      columnDefinitions,
+      displayOrder: idx,
+      isEditable: !SM_LOOKUP_READONLY_TABLES.has(table),
+      createdAt: '',
+      updatedAt: '',
+      rows: rows.map((r: any, rowIdx: number) => ({
+        id: String(r.id),
+        tableId: `live:${table}`,
+        rowData: r,
+        rowOrder: rowIdx,
+        createdAt: '',
+        updatedAt: '',
+      })),
+    };
+  }
+
+  async getDeslagAllowanceTable(): Promise<any> {
+    const { data, error } = await this.databaseService
+      .getPrivilegedClient('reference-data: sheet-metal lookup tables, global shared')
+      .from('sm_reference_data')
+      .select('raw')
+      .eq('category', 'machine')
+      .eq('raw->>machine_category', 'Deslag Machine');
+    if (error)
+      throw new InternalServerErrorException('Failed to read the Deslag machine library');
+    const rows = (data ?? [])
+      .map((r) => ({
+        machine_name: String(r.raw?.name ?? ''),
+        perimeter_allowance_s_per_mm: Number(r.raw?.perimeter_allowance_s_per_mm),
+      }))
+      .filter((r) => r.machine_name && r.perimeter_allowance_s_per_mm > 0)
+      .sort((a, b) => a.machine_name.localeCompare(b.machine_name));
+    return {
+      id: 'machine_library:deslag_allowance',
+      tableName: 'Deslag machine library — perimeter allowance',
+      columnDefinitions: [
+        { name: 'machine_name', label: 'Machine' },
+        {
+          name: 'perimeter_allowance_s_per_mm',
+          label: 'Perimeter Allowance',
+          unit: 's/mm',
+        },
+      ],
+      rows,
+    };
+  }
+
+  async getTurretMachinesTable(): Promise<ReferenceTablePayload> {
+    const db = this.databaseService.getPrivilegedClient(
+      'reference-data: sheet-metal lookup tables, global shared',
+    );
+    const [machines, library] = await Promise.all([
+      db
+        .from('sm_reference_data')
+        .select('key, raw')
+        .eq('category', 'machine')
+        .like('key', 'turretPunchMachine:%'),
+      db
+        .from('sm_reference_data')
+        .select('key, raw')
+        .eq('category', 'machine')
+        .like('key', 'Turret Press (Punch Press):%'),
+    ]);
+    if (machines.error || library.error)
+      throw new InternalServerErrorException(
+        'Failed to read the Turret Press machine library',
+      );
+    return turretMachinesTable(machines.data ?? [], library.data ?? []);
+  }
+
+  async getMachineSourceTable(
+    machineId: string,
+    column: string,
+    accessToken: string,
+  ): Promise<SourceTable> {
+    const db = this.databaseService.getClient(accessToken);
+    const { data: own, error } = await db
+      .from('mhr_records')
+      .select('id, machine_class, location')
+      .eq('id', machineId)
+      .maybeSingle();
+    if (error)
+      throw new InternalServerErrorException(
+        `Failed to read the machine (${error.message})`,
+      );
+    if (!own) throw new NotFoundException(`Machine ${machineId} not found`);
+    let q = db.from('mhr_records').select('*').eq('machine_class', own.machine_class);
+    q = own.location == null ? q.is('location', null) : q.eq('location', own.location);
+    const { data: rows, error: rowsError } = await q.limit(500);
+    if (rowsError)
+      throw new InternalServerErrorException(
+        `Failed to read the machines (${rowsError.message})`,
+      );
+    return machineSourceTable(
+      rows ?? [],
+      {
+        id: String(own.id),
+        machineClass: String(own.machine_class),
+        location: own.location ?? null,
+      },
+      column,
+    );
+  }
+
+  async getMaterialSourceTable(
+    materialId: string,
+    column: string,
+    accessToken: string,
+  ): Promise<SourceTable> {
+    const db = this.databaseService.getClient(accessToken);
+    const { data: own, error } = await db
+      .from('raw_materials')
+      .select('id, material_group')
+      .eq('id', materialId)
+      .maybeSingle();
+    if (error)
+      throw new InternalServerErrorException(
+        `Failed to read the material (${error.message})`,
+      );
+    if (!own) throw new NotFoundException(`Material ${materialId} not found`);
+    let q = db.from('raw_materials').select('*');
+    q =
+      own.material_group == null
+        ? q.eq('id', own.id)
+        : q.eq('material_group', own.material_group);
+    const { data: rows, error: rowsError } = await q.limit(500);
+    if (rowsError)
+      throw new InternalServerErrorException(
+        `Failed to read the materials (${rowsError.message})`,
+      );
+    const props: MaterialProperty[] = [];
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+      let p = db
+        .from('raw_material_properties')
+        .select(
+          'raw_material_id, property_key, value_num, raw_materials!inner(material_group)',
+        )
+        .not('value_num', 'is', null);
+      p =
+        own.material_group == null
+          ? p.eq('raw_material_id', own.id)
+          : p.eq('raw_materials.material_group', own.material_group);
+      const { data, error: propsError } = await p
+        .order('raw_material_id')
+        .order('property_key')
+        .range(from, from + PAGE - 1);
+      if (propsError)
+        throw new InternalServerErrorException(
+          `Failed to read the material properties (${propsError.message})`,
+        );
+      props.push(...((data ?? []) as unknown as MaterialProperty[]));
+      if (!data || data.length < PAGE) break;
+    }
+    return materialSourceTable(
+      rows ?? [],
+      { id: String(own.id), group: own.material_group ?? null },
+      column,
+      props,
+    );
+  }
+
+  async getPressBrakeMachinesTable(accessToken: string): Promise<ReferenceTablePayload> {
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('sm_reference_data')
+      .select('key, raw')
+      .eq('category', 'machine')
+      .not('raw->bend_cycle_time_s', 'is', null);
+    if (error)
+      throw new InternalServerErrorException(
+        'Failed to read the press brake machine library',
+      );
+    return pressBrakeMachinesTable(data ?? []);
+  }
+
+  async getWaterjetMachinesTable(): Promise<ReferenceTablePayload> {
+    const { data, error } = await this.databaseService
+      .getPrivilegedClient('reference-data: sheet-metal lookup tables, global shared')
+      .from('sm_reference_data')
+      .select('key, raw')
+      .eq('category', 'machine')
+      .like('key', 'Waterjet Cutting Machine:%');
+    if (error)
+      throw new InternalServerErrorException(
+        'Failed to read the waterjet machine library',
+      );
+    return waterjetMachinesTable(data ?? []);
+  }
+
+  async getStrokeRateFactorTable(): Promise<ReferenceTablePayload> {
+    const { data, error } = await this.databaseService
+      .getPrivilegedClient('reference-data: sheet-metal lookup tables, global shared')
+      .from('sm_reference_data')
+      .select('raw')
+      .eq('category', 'lookup_table')
+      .like('key', 'strokeRateFactor:%');
+    if (error)
+      throw new InternalServerErrorException(
+        'Failed to read the stroke rate factor table',
+      );
+    return strokeRateFactorTable(data ?? []);
+  }
+
+  async getSmLookupTableByName(table: string, accessToken: string): Promise<any> {
+    if (!getAllSmLookupTableNames().has(table)) {
+      throw new BadRequestException(
+        `"${table}" is not a recognized cost-engine lookup table`,
+      );
+    }
+    const client = this.databaseService.getClient(accessToken);
+    const payload = await this.buildLiveSmLookupTablePayload(
+      client,
+      table,
+      table,
+      `Live ${table} data`,
+      0,
+    );
+    if (!payload) throw new InternalServerErrorException(`Failed to read ${table}`);
+    return payload;
+  }
+
+  async getMachiningLookupTableByName(
+    table: string,
+    outputColumn: string | undefined,
+  ): Promise<any> {
+    const db = this.databaseService.getPrivilegedClient(
+      'reference-data: machining_reference_data, public-read',
+    );
+    let flat;
+    if (table === 'variables') {
+      const { data, error } = await db
+        .from('machining_reference_data')
+        .select('key, value, unit_type, notes')
+        .eq('category', 'variable')
+        .eq('source_version', MACHINING_REFERENCE_SOURCE_VERSION)
+        .order('key');
+      if (error)
+        throw new InternalServerErrorException(
+          `Failed to read machining variables: ${error.message}`,
+        );
+      flat = variablesAsTable(data ?? []);
+    } else {
+      const { data, error } = await db
+        .from('machining_reference_data')
+        .select('raw')
+        .eq('category', 'lookup_table')
+        .eq('source_version', MACHINING_REFERENCE_SOURCE_VERSION)
+        .eq('key', table)
+        .maybeSingle();
+      if (error)
+        throw new InternalServerErrorException(
+          `Failed to read ${table}: ${error.message}`,
+        );
+      flat = flattenMachiningLookupTable(table, data?.raw ?? null);
+    }
+    const columns =
+      outputColumn && flat.columns.includes(outputColumn)
+        ? [...flat.columns.filter((c) => c !== outputColumn), outputColumn]
+        : flat.columns;
+    return {
+      id: `machining:${table}`,
+      tableName: `${table} (machining reference data)`,
+      columnDefinitions: columns.map((name) => ({ name, label: name })),
+      rows: flat.rows,
+    };
+  }
+
+  async updateSmLookupRow(
+    table: string,
+    rowId: string,
+    updates: Record<string, unknown>,
+    accessToken: string,
+  ): Promise<any> {
+    if (!getAllSmLookupTableNames().has(table)) {
+      throw new BadRequestException(
+        `"${table}" is not a recognized cost-engine lookup table`,
+      );
+    }
+    if (SM_LOOKUP_READONLY_TABLES.has(table)) {
+      throw new BadRequestException(
+        `"${table}" is read-only staged reference data and cannot be edited here`,
+      );
+    }
+
+    const client = this.databaseService.getClient(accessToken);
+
+    const { data: existingRow, error: fetchError } = await client
+      .from(table)
+      .select('*')
+      .eq('id', rowId)
+      .single();
+
+    if (fetchError || !existingRow) {
+      throw new NotFoundException(`Row ${rowId} not found in ${table}`);
+    }
+
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(updates)) {
+      if (SM_LOOKUP_READONLY_COLUMNS.has(key)) continue;
+      if (!(key in existingRow)) {
+        throw new BadRequestException(`"${key}" is not a real column on ${table}`);
+      }
+      sanitized[key] = typeof existingRow[key] === 'number' ? Number(value) : value;
+    }
+
+    if (Object.keys(sanitized).length === 0) {
+      return {
+        id: String(existingRow.id),
+        tableId: `live:${table}`,
+        rowData: existingRow,
+        rowOrder: 0,
+        createdAt: '',
+        updatedAt: '',
+      };
+    }
+
+    const { data, error } = await client
+      .from(table)
+      .update(sanitized)
+      .eq('id', rowId)
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(
+        `Failed to update ${table} row ${rowId}: ${error?.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(`Failed to update row: ${error?.message}`);
+    }
+
+    return {
+      id: String(data.id),
+      tableId: `live:${table}`,
+      rowData: data,
+      rowOrder: 0,
+      createdAt: '',
+      updatedAt: '',
+    };
+  }
+
+  async findAll(
+    query: QueryProcessesDto,
+    userId?: string,
+    accessToken?: string,
+  ): Promise<ProcessListResponseDto> {
+    this.logger.log('Fetching all processes', 'ProcessesService');
+
+    const page = query.page || 1;
+    const limit = Math.min(query.limit || 10, 100);
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+
+    let queryBuilder = this.databaseService
+      .getUserClient(accessToken)
+      .from('processes')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .range(from, to);
+
+    if (query.category) {
+      queryBuilder = queryBuilder.eq('process_category', query.category);
+    }
+
+    if (query.machineType) {
+      queryBuilder = queryBuilder.eq('machine_type', query.machineType);
+    }
+
+    if (query.search) {
+      queryBuilder = queryBuilder.or(
+        orIlikeContains(['process_name', 'description'], query.search),
+      );
+    }
+
+    const { data, error, count } = await queryBuilder;
+
+    if (error) {
+      this.logger.error(`Error fetching processes: ${error.message}`, 'ProcessesService');
+      throw new InternalServerErrorException(
+        `Failed to fetch processes: ${error.message}`,
+      );
+    }
+
+    const processes = (data || []).map((row) => ProcessResponseDto.fromDatabase(row));
+
+    return {
+      processes,
+      count: count || 0,
+      page,
+      limit,
+    };
+  }
+
+  async findOne(
+    id: string,
+    userId: string,
+    accessToken: string,
+  ): Promise<ProcessResponseDto> {
+    this.logger.log(`Fetching process: ${id}`, 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('processes')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (error || !data) {
+      this.logger.error(`Process not found: ${id}`, 'ProcessesService');
+      throw new NotFoundException(`Process with ID ${id} not found`);
+    }
+
+    return ProcessResponseDto.fromDatabase(data);
+  }
+
+  async create(
+    createProcessDto: CreateProcessDto,
+    userId: string,
+    accessToken: string,
+  ): Promise<ProcessResponseDto> {
+    this.logger.log('Creating process', 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('processes')
+      .insert({
+        process_name: createProcessDto.processName,
+        process_category: createProcessDto.processCategory,
+        description: createProcessDto.description,
+        standard_time_minutes: createProcessDto.standardTimeMinutes,
+        setup_time_minutes: createProcessDto.setupTimeMinutes,
+        cycle_time_minutes: createProcessDto.cycleTimeMinutes,
+        machine_required: createProcessDto.machineRequired,
+        machine_type: createProcessDto.machineType,
+        labor_required: createProcessDto.laborRequired,
+        skill_level_required: createProcessDto.skillLevelRequired,
+        user_id: userId || null,
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(`Error creating process: ${error?.message}`, 'ProcessesService');
+      throw new InternalServerErrorException(
+        `Failed to create process: ${error?.message}`,
+      );
+    }
+
+    return ProcessResponseDto.fromDatabase(data);
+  }
+
+  async update(
+    id: string,
+    updateProcessDto: UpdateProcessDto,
+    userId: string,
+    accessToken: string,
+  ): Promise<ProcessResponseDto> {
+    this.logger.log(`Updating process: ${id}`, 'ProcessesService');
+
+    const updateData: any = {};
+    if (updateProcessDto.processName !== undefined)
+      updateData.process_name = updateProcessDto.processName;
+    if (updateProcessDto.processCategory !== undefined)
+      updateData.process_category = updateProcessDto.processCategory;
+    if (updateProcessDto.description !== undefined)
+      updateData.description = updateProcessDto.description;
+    if (updateProcessDto.standardTimeMinutes !== undefined)
+      updateData.standard_time_minutes = updateProcessDto.standardTimeMinutes;
+    if (updateProcessDto.setupTimeMinutes !== undefined)
+      updateData.setup_time_minutes = updateProcessDto.setupTimeMinutes;
+    if (updateProcessDto.cycleTimeMinutes !== undefined)
+      updateData.cycle_time_minutes = updateProcessDto.cycleTimeMinutes;
+    if (updateProcessDto.machineRequired !== undefined)
+      updateData.machine_required = updateProcessDto.machineRequired;
+    if (updateProcessDto.machineType !== undefined)
+      updateData.machine_type = updateProcessDto.machineType;
+    if (updateProcessDto.laborRequired !== undefined)
+      updateData.labor_required = updateProcessDto.laborRequired;
+    if (updateProcessDto.skillLevelRequired !== undefined)
+      updateData.skill_level_required = updateProcessDto.skillLevelRequired;
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('processes')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(`Error updating process: ${error?.message}`, 'ProcessesService');
+      throw new NotFoundException(`Failed to update process with ID ${id}`);
+    }
+
+    return ProcessResponseDto.fromDatabase(data);
+  }
+
+  async remove(
+    id: string,
+    userId: string,
+    accessToken: string,
+  ): Promise<{ message: string }> {
+    this.logger.log(`Deleting process: ${id}`, 'ProcessesService');
+
+    const { error } = await this.databaseService
+      .getClient(accessToken)
+      .from('processes')
+      .delete()
+      .eq('id', id);
+
+    if (error) {
+      this.logger.error(`Error deleting process: ${error.message}`, 'ProcessesService');
+      throw new InternalServerErrorException(
+        `Failed to delete process: ${error.message}`,
+      );
+    }
+
+    return { message: 'Process deleted successfully' };
+  }
+
+  async getReferenceTables(processId: string, accessToken: string): Promise<any[]> {
+    this.logger.log(
+      `Fetching reference tables for process: ${processId}`,
+      'ProcessesService',
+    );
+    const client = this.databaseService.getClient(accessToken);
+
+    const { data: tables, error: tablesError } = await client
+      .from('process_reference_tables')
+      .select('*')
+      .eq('process_id', processId)
+      .order('display_order', { ascending: true });
+
+    if (tablesError) {
+      this.logger.error(
+        `Error fetching reference tables: ${tablesError.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to fetch reference tables: ${tablesError.message}`,
+      );
+    }
+
+    let targetTables: any[] = tables || [];
+
+    if (targetTables.length === 0) {
+      const { data: proc } = await client
+        .from('processes')
+        .select('process_name')
+        .eq('id', processId)
+        .single();
+
+      if (proc?.process_name) {
+        const { data: globalProcs } = await client
+          .from('processes')
+          .select('id')
+          .ilike('process_name', proc.process_name)
+          .eq('is_global', true)
+          .limit(10);
+
+        if (globalProcs?.length) {
+          const globalIds = globalProcs.map((p: any) => p.id);
+          const { data: globalTables } = await client
+            .from('process_reference_tables')
+            .select('*')
+            .in('process_id', globalIds)
+            .order('display_order', { ascending: true });
+          targetTables = globalTables || [];
+          if (targetTables.length > 0) {
+            this.logger.log(
+              `Global fallback: returning ${targetTables.length} tables from global "${proc.process_name}" process`,
+              'ProcessesService',
+            );
+          }
+        }
+      }
+    }
+
+    const tablesWithRows = await Promise.all(
+      targetTables.map(async (table) => {
+        const { data: rows, error: rowsError } = await client
+          .from('process_table_rows')
+          .select('*')
+          .eq('table_id', table.id)
+          .order('row_order', { ascending: true });
+
+        if (rowsError) {
+          this.logger.error(
+            `Error fetching rows for table ${table.id}: ${rowsError.message}`,
+            'ProcessesService',
+          );
+          return { ...table, rows: [] };
+        }
+
+        return { ...table, rows: rows || [] };
+      }),
+    );
+
+    return tablesWithRows.map((t) => this.mapReferenceTableToResponse(t));
+  }
+
+  async getReferenceTable(tableId: string, accessToken: string): Promise<any> {
+    this.logger.log(`Fetching reference table: ${tableId}`, 'ProcessesService');
+
+    const { data: table, error: tableError } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_reference_tables')
+      .select('*')
+      .eq('id', tableId)
+      .single();
+
+    if (tableError || !table) {
+      this.logger.error(`Reference table not found: ${tableId}`, 'ProcessesService');
+      throw new NotFoundException(`Reference table with ID ${tableId} not found`);
+    }
+
+    const { data: rows, error: rowsError } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_table_rows')
+      .select('*')
+      .eq('table_id', tableId)
+      .order('row_order', { ascending: true });
+
+    if (rowsError) {
+      this.logger.error(`Error fetching rows: ${rowsError.message}`, 'ProcessesService');
+      return this.mapReferenceTableToResponse({ ...table, rows: [] });
+    }
+
+    return this.mapReferenceTableToResponse({ ...table, rows: rows || [] });
+  }
+
+  async createReferenceTable(
+    dto: CreateReferenceTableDto,
+    accessToken: string,
+  ): Promise<any> {
+    this.logger.log('Creating reference table', 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_reference_tables')
+      .insert({
+        process_id: dto.processId,
+        table_name: dto.tableName,
+        table_description: dto.tableDescription,
+        column_definitions: dto.columnDefinitions,
+        display_order: dto.displayOrder || 0,
+        is_editable: dto.isEditable !== undefined ? dto.isEditable : true,
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(
+        `Error creating reference table: ${error?.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to create reference table: ${error?.message}`,
+      );
+    }
+
+    return data;
+  }
+
+  async deleteReferenceTable(
+    tableId: string,
+    accessToken: string,
+  ): Promise<{ message: string }> {
+    this.logger.log(`Deleting reference table: ${tableId}`, 'ProcessesService');
+
+    const { error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_reference_tables')
+      .delete()
+      .eq('id', tableId);
+
+    if (error) {
+      this.logger.error(
+        `Error deleting reference table: ${error.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to delete reference table: ${error.message}`,
+      );
+    }
+
+    return { message: 'Reference table deleted successfully' };
+  }
+
+  async createTableRow(dto: CreateTableRowDto, accessToken: string): Promise<any> {
+    this.logger.log('Creating table row', 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_table_rows')
+      .insert({
+        table_id: dto.tableId,
+        row_data: dto.rowData,
+        row_order: dto.rowOrder || 0,
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(
+        `Error creating table row: ${error?.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to create table row: ${error?.message}`,
+      );
+    }
+
+    return data;
+  }
+
+  async bulkUpdateTableRows(
+    dto: BulkUpdateTableRowsDto,
+    accessToken: string,
+  ): Promise<any[]> {
+    this.logger.log(`Bulk updating rows for table: ${dto.tableId}`, 'ProcessesService');
+
+    const { error: deleteError } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_table_rows')
+      .delete()
+      .eq('table_id', dto.tableId);
+
+    if (deleteError) {
+      this.logger.error(
+        `Error deleting old rows: ${deleteError.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to delete old rows: ${deleteError.message}`,
+      );
+    }
+
+    const rowsToInsert = dto.rows.map((row) => ({
+      table_id: dto.tableId,
+      row_data: row.row_data,
+      row_order: row.row_order,
+    }));
+
+    const { data, error: insertError } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_table_rows')
+      .insert(rowsToInsert)
+      .select();
+
+    if (insertError || !data) {
+      this.logger.error(
+        `Error inserting new rows: ${insertError?.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to insert new rows: ${insertError?.message}`,
+      );
+    }
+
+    return data;
+  }
+
+  async catalogue(accessToken: string): Promise<CatalogueRow[]> {
+    const client = this.databaseService.getClient(accessToken);
+    const rows: CatalogueRow[] = [];
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await client
+        .from('process_calculator_mappings')
+        .select('process_group, process_route, is_active')
+        .order('process_group', { ascending: true })
+        .order('display_order', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error)
+        throw new Error(`The process catalogue could not be read: ${error.message}`);
+      for (const row of data as {
+        process_group: string | null;
+        process_route: string | null;
+        is_active: boolean | null;
+      }[]) {
+        if (row.process_group && row.process_route)
+          rows.push({
+            processGroup: row.process_group,
+            process: row.process_route,
+            active: row.is_active === true,
+          });
+      }
+      if (data.length < PAGE) break;
+    }
+    return rows;
+  }
+
+  async processesByGroup(accessToken: string): Promise<Map<string, string[]>> {
+    const client = this.databaseService.getClient(accessToken);
+    const held = new Map<string, string[]>();
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await client
+        .from('process_calculator_mappings')
+        .select('process_group, process_route')
+        .eq('is_active', true)
+        .order('process_group', { ascending: true })
+        .order('display_order', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error)
+        throw new Error(`The process catalogue could not be read: ${error.message}`);
+      for (const row of (data ?? []) as {
+        process_group: string | null;
+        process_route: string | null;
+      }[]) {
+        const group = row.process_group?.trim(),
+          process = row.process_route?.trim();
+        if (!group || !process) continue;
+        const processes = held.get(group) ?? [];
+        if (!processes.includes(process)) processes.push(process);
+        held.set(group, processes);
+      }
+      if (!data || data.length < PAGE) break;
+    }
+    return held;
+  }
+
+  async getProcessCalculatorMappings(
+    query: QueryProcessCalculatorMappingsDto,
+    accessToken: string,
+  ): Promise<ProcessCalculatorMappingListResponseDto> {
+    this.logger.log('Fetching process calculator mappings', 'ProcessesService');
+
+    const page = query.page || 1;
+    const limit = Math.min(query.limit || 50, 1000);
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+
+    const client = this.databaseService.getClient(accessToken);
+    let queryBuilder = client
+      .from('process_calculator_mappings')
+      .select('*', { count: 'exact' })
+      .order('display_order', { ascending: true })
+      .range(from, to);
+
+    if (query.processGroup) {
+      queryBuilder = queryBuilder.eq('process_group', query.processGroup);
+    }
+
+    if (query.processRoute) {
+      queryBuilder = queryBuilder.eq('process_route', query.processRoute);
+    }
+
+    if (query.operation) {
+      queryBuilder = queryBuilder.eq('operation', query.operation);
+    }
+
+    if (query.calculatorId) {
+      queryBuilder = queryBuilder.eq('calculator_id', query.calculatorId);
+    }
+
+    if (query.isActive !== undefined) {
+      queryBuilder = queryBuilder.eq('is_active', query.isActive);
+    }
+
+    if (query.search) {
+      queryBuilder = queryBuilder.or(
+        orIlikeContains(
+          ['process_group', 'process_route', 'operation', 'calculator_name'],
+          query.search,
+        ),
+      );
+    }
+
+    const { data, error, count } = await queryBuilder;
+
+    if (error) {
+      this.logger.error(
+        `Error fetching process calculator mappings: ${error.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to fetch process calculator mappings: ${error.message}`,
+      );
+    }
+
+    const taxonomy = await this.getTaxonomyForMappings(client, data ?? []);
+    const mappings = (data || []).map((row) =>
+      ProcessCalculatorMappingResponseDto.fromDatabase(
+        row,
+        taxonomy.get(row.canonical_process_id),
+      ),
+    );
+
+    return {
+      mappings,
+      count: count || 0,
+      page,
+      limit,
+    };
+  }
+
+  private async fetchAllRows(
+    client: ReturnType<DatabaseService['getClient']>,
+    table: string,
+    select: string,
+    canonicalIds: string[],
+  ): Promise<any[]> {
+    const PAGE_SIZE = 1000;
+    const all: any[] = [];
+    for (const ids of this.chunkIds(canonicalIds)) {
+      let from = 0;
+      for (;;) {
+        const { data, error } = await client
+          .from(table)
+          .select(select)
+          .in('canonical_process_id', ids)
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (error) {
+          this.logger.error(
+            `Error paginating ${table}: ${error.message}`,
+            'ProcessesService',
+          );
+          throw new InternalServerErrorException(
+            `Failed to fetch ${table}: ${error.message}`,
+          );
+        }
+        all.push(...(data ?? []));
+        if (!data || data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
+    }
+    return all;
+  }
+
+  private chunkIds(ids: string[], size = 60): string[][] {
+    const out: string[][] = [];
+    for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+    return out;
+  }
+
+  private async getTaxonomyForMappings(
+    client: ReturnType<DatabaseService['getClient']>,
+    rows: any[],
+  ): Promise<Map<string, ProcessTaxonomyHint>> {
+    const result = new Map<string, ProcessTaxonomyHint>();
+    const canonicalIds = Array.from(
+      new Set(rows.map((r) => r.canonical_process_id).filter(Boolean)),
+    );
+    if (canonicalIds.length === 0) return result;
+
+    const batches = this.chunkIds(canonicalIds);
+    const [taxonomyResults, operationRows, aliasResults] = await Promise.all([
+      Promise.all(
+        batches.map((ids) =>
+          client
+            .from('process_taxonomy')
+            .select(
+              'id, process_name, default_machine_name, default_tool_shop_name, roadmap_status',
+            )
+            .in('id', ids),
+        ),
+      ),
+      this.fetchAllRows(
+        client,
+        'process_taxonomy_operations',
+        'canonical_process_id, operation_category, feature_type, raw_compound_string',
+        canonicalIds,
+      ),
+      Promise.all(
+        batches.map((ids) =>
+          client
+            .from('process_taxonomy_aliases')
+            .select('canonical_process_id, alias, source')
+            .in('canonical_process_id', ids),
+        ),
+      ),
+    ]);
+    const taxonomyRows = taxonomyResults.flatMap((r) => r.data ?? []);
+    const aliasRows = aliasResults.flatMap((r) => r.data ?? []);
+
+    const operationsByCanonicalId = new Map<
+      string,
+      { operationCategory: string | null; featureType: string | null; raw: string }[]
+    >();
+    for (const op of operationRows ?? []) {
+      const list = operationsByCanonicalId.get(op.canonical_process_id) ?? [];
+      list.push({
+        operationCategory: op.operation_category,
+        featureType: op.feature_type,
+        raw: op.raw_compound_string,
+      });
+      operationsByCanonicalId.set(op.canonical_process_id, list);
+    }
+    const aliasesByCanonicalId = new Map<string, string[]>();
+    for (const a of aliasRows ?? []) {
+      const list = aliasesByCanonicalId.get(a.canonical_process_id) ?? [];
+      list.push(a.alias);
+      aliasesByCanonicalId.set(a.canonical_process_id, list);
+    }
+
+    for (const t of taxonomyRows ?? []) {
+      result.set(t.id, {
+        processName: t.process_name,
+        defaultMachineName: t.default_machine_name ?? null,
+        defaultToolShopName: t.default_tool_shop_name ?? null,
+        roadmapStatus: t.roadmap_status,
+        aliases: aliasesByCanonicalId.get(t.id) ?? [],
+        operations: operationsByCanonicalId.get(t.id) ?? [],
+      });
+    }
+    return result;
+  }
+
+  async createProcessCalculatorMapping(
+    dto: CreateProcessCalculatorMappingDto,
+    accessToken: string,
+    organizationId: string,
+  ): Promise<ProcessCalculatorMappingResponseDto> {
+    this.logger.log('Creating process calculator mapping', 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_calculator_mappings')
+      .insert({
+        process_group: dto.processGroup,
+        process_route: dto.processRoute,
+        operation: dto.operation,
+        calculator_id: dto.calculatorId || null,
+        calculator_name: dto.calculatorName || null,
+        is_active: dto.isActive !== undefined ? dto.isActive : true,
+        display_order: dto.displayOrder || 0,
+        organization_id: organizationId,
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(
+        `Error creating process calculator mapping: ${error?.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to create process calculator mapping: ${error?.message}`,
+      );
+    }
+
+    return ProcessCalculatorMappingResponseDto.fromDatabase(data);
+  }
+
+  async updateProcessCalculatorMapping(
+    id: string,
+    dto: UpdateProcessCalculatorMappingDto,
+    accessToken: string,
+  ): Promise<ProcessCalculatorMappingResponseDto> {
+    this.logger.log(`Updating process calculator mapping: ${id}`, 'ProcessesService');
+
+    const updateData: any = {};
+    if (dto.processGroup !== undefined) updateData.process_group = dto.processGroup;
+    if (dto.processRoute !== undefined) updateData.process_route = dto.processRoute;
+    if (dto.operation !== undefined) updateData.operation = dto.operation;
+    if (dto.calculatorId !== undefined) updateData.calculator_id = dto.calculatorId;
+    if (dto.calculatorName !== undefined) updateData.calculator_name = dto.calculatorName;
+    if (dto.isActive !== undefined) updateData.is_active = dto.isActive;
+    if (dto.displayOrder !== undefined) updateData.display_order = dto.displayOrder;
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_calculator_mappings')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error || !data) {
+      this.logger.error(
+        `Error updating process calculator mapping: ${error?.message}`,
+        'ProcessesService',
+      );
+      throw new NotFoundException(
+        `Failed to update process calculator mapping with ID ${id}`,
+      );
+    }
+
+    return ProcessCalculatorMappingResponseDto.fromDatabase(data);
+  }
+
+  async deleteProcessCalculatorMapping(
+    id: string,
+    accessToken: string,
+  ): Promise<{ message: string }> {
+    this.logger.log(`Deleting process calculator mapping: ${id}`, 'ProcessesService');
+
+    const { error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_calculator_mappings')
+      .delete()
+      .eq('id', id);
+
+    if (error) {
+      this.logger.error(
+        `Error deleting process calculator mapping: ${error.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to delete process calculator mapping: ${error.message}`,
+      );
+    }
+
+    return { message: 'Process calculator mapping deleted successfully' };
+  }
+
+  async getDomainVariables(
+    domain: ReferenceDomain,
+    accessToken: string,
+    search?: string,
+    category?: string,
+  ): Promise<{ domain: string; total: number; categories: string[]; variables: any[] }> {
+    const { table, versions, excludeVersions } = REFERENCE_DOMAINS[domain];
+    const client = this.databaseService.getClient(accessToken);
+
+    const PAGE = 1000;
+    const rows: any[] = [];
+    for (let from = 0; ; from += PAGE) {
+      let q = client
+        .from(table)
+        .select(
+          'id, category, source_region, source_version, key, value, unit_type, notes',
+        )
+        .neq('category', 'machine');
+      if (table !== 'machining_reference_data')
+        q = q.or('category.neq.lookup_table,raw->rows.not.is.null,raw->0.not.is.null');
+      if (versions) q = q.in('source_version', versions);
+      if (excludeVersions)
+        q = q.not(
+          'source_version',
+          'in',
+          `(${excludeVersions.map((v) => `"${v}"`).join(',')})`,
+        );
+      const { data, error } = await q
+        .order('id', { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error) {
+        this.logger.error(
+          `Error fetching ${table}: ${error.message}`,
+          'ProcessesService',
+        );
+        throw new InternalServerErrorException(
+          `Failed to fetch ${domain} variables: ${error.message}`,
+        );
+      }
+      rows.push(...(data ?? []));
+      if (!data || data.length < PAGE) break;
+    }
+
+    const latestByKey = new Map<string, any>();
+    for (const r of rows) {
+      const dedupeKey = `${r.category}::${r.source_region}::${r.key}`;
+      const existing = latestByKey.get(dedupeKey);
+      if (!existing || String(r.source_version) > String(existing.source_version)) {
+        latestByKey.set(dedupeKey, r);
+      }
+    }
+    const all = [...latestByKey.values()];
+    const categories = [...new Set(all.map((r) => r.category as string))].sort();
+
+    const needle = search?.trim().toLowerCase();
+    const listed = all
+      .filter((r) => !category || r.category === category)
+      .filter(
+        (r) =>
+          !needle ||
+          String(r.key).toLowerCase().includes(needle) ||
+          String(r.notes ?? '')
+            .toLowerCase()
+            .includes(needle),
+      )
+      .sort((a, b) =>
+        a.category === b.category
+          ? String(a.key).localeCompare(String(b.key))
+          : String(a.category).localeCompare(String(b.category)),
+      );
+
+    return {
+      domain,
+      total: listed.length,
+      categories,
+      variables: listed.map((r: any) => ({
+        id: r.id,
+        category: r.category,
+        sourceRegion: r.source_region,
+        sourceVersion: r.source_version,
+        key: r.key,
+        value: r.value,
+        unitType: r.unit_type,
+        notes: r.notes,
+      })),
+    };
+  }
+
+  async getReferenceLookup(
+    domain: ReferenceDomain,
+    key: string,
+    accessToken: string,
+  ): Promise<{
+    key: string;
+    sourceVersion: string;
+    columns: string[];
+    rows: Record<string, unknown>[];
+  }> {
+    const { table, versions, excludeVersions } = REFERENCE_DOMAINS[domain];
+    let q = this.databaseService
+      .getClient(accessToken)
+      .from(table)
+      .select('key, source_version, raw')
+      .eq('category', 'lookup_table')
+      .eq('key', key);
+    if (versions) q = q.in('source_version', versions);
+    if (excludeVersions)
+      q = q.not(
+        'source_version',
+        'in',
+        `(${excludeVersions.map((v) => `"${v}"`).join(',')})`,
+      );
+    const { data, error } = await q
+      .order('source_version', { ascending: false })
+      .limit(1);
+    if (error)
+      throw new InternalServerErrorException(
+        `Failed to read lookup ${key}: ${error.message}`,
+      );
+    const row = data?.[0] as
+      { key: string; source_version: string; raw: any } | undefined;
+    if (!row)
+      throw new NotFoundException(`No staged lookup table "${key}" for ${domain}`);
+    const flat = flattenMachiningLookupTable(row.key, row.raw);
+    const columns: string[] =
+      Array.isArray(row.raw?.columns) &&
+      row.raw.columns.every((c: string) => flat.columns.includes(c))
+        ? [
+            ...row.raw.columns,
+            ...flat.columns.filter((c) => !row.raw.columns.includes(c)),
+          ]
+        : flat.columns;
+    return { key: row.key, sourceVersion: row.source_version, columns, rows: flat.rows };
+  }
+
+  async importCalculatorMappingsFromExcel(
+    fileBuffer: Buffer,
+    replaceExisting: boolean,
+    userId: string,
+    accessToken: string,
+    organizationId: string,
+  ): Promise<{ imported: number; skipped: number }> {
+    const workbook = await readWorkbook(fileBuffer);
+
+    const PROCESS_SHEET_NAMES = [
+      'processes',
+      'process',
+      'process mappings',
+      'process_mappings',
+      'calculator mappings',
+      'process calculator',
+      'ref_process',
+      'process routes',
+    ];
+    const namedSheet = workbook.worksheets.find((ws) =>
+      PROCESS_SHEET_NAMES.includes(ws.name.toLowerCase().trim()),
+    );
+    const headerSheet = !namedSheet
+      ? workbook.worksheets.find((ws) => {
+          const r1 = ws.getRow(1);
+          for (let c = 1; c <= 5; c++) {
+            const v = String(r1.getCell(c).value || '').toLowerCase();
+            if (
+              v.includes('process group') ||
+              v.includes('process route') ||
+              v.includes('process_group')
+            )
+              return true;
+          }
+          return false;
+        })
+      : null;
+    const sheet = namedSheet ?? headerSheet ?? workbook.worksheets[0];
+    if (!sheet) throw new BadRequestException('No worksheet found in Excel file');
+
+    const SKIP_VALUES = new Set([
+      's.no',
+      'sno',
+      's no',
+      'sl no',
+      'sr no',
+      'serial no',
+      'basic info',
+      'location',
+      'process group',
+      'process route',
+      'process_group',
+      'process_route',
+      'operation',
+      'name',
+      'type',
+      'category',
+      'description',
+    ]);
+
+    const seenKeys = new Set<string>();
+    const rows: Array<{ processGroup: string; processRoute: string; operation: string }> =
+      [];
+    let lastProcessGroup: string | null = null;
+    let isHeader = true;
+
+    const isValidLabel = (v: string | null): v is string =>
+      v !== null &&
+      v.length > 0 &&
+      v.length <= 100 &&
+      isNaN(Number(v)) &&
+      !v.includes('|') &&
+      !v.includes('USD→INR') &&
+      !v.includes('USD->INR') &&
+      !SKIP_VALUES.has(v.toLowerCase().trim());
+
+    sheet.eachRow((row) => {
+      if (isHeader) {
+        isHeader = false;
+        return;
+      }
+
+      const rawGroup = row.getCell(1).value;
+      const rawRoute = row.getCell(2).value;
+      const rawOp = row.getCell(3).value;
+
+      const processGroup = rawGroup ? String(rawGroup).trim() : null;
+      const processRoute = rawRoute ? String(rawRoute).trim() : null;
+      const operation = rawOp ? String(rawOp).trim() : null;
+
+      if (processGroup && SKIP_VALUES.has(processGroup.toLowerCase())) return;
+
+      if (isValidLabel(processGroup)) lastProcessGroup = processGroup;
+      if (!lastProcessGroup || !isValidLabel(processRoute) || !isValidLabel(operation))
+        return;
+
+      const key = `${lastProcessGroup}\x00${processRoute}\x00${operation}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+
+      rows.push({ processGroup: lastProcessGroup, processRoute, operation });
+    });
+
+    if (rows.length === 0)
+      throw new BadRequestException('No valid rows found in Excel file');
+
+    const client = this.databaseService.getClient(accessToken);
+
+    if (replaceExisting) {
+      const { error: delError } = await client
+        .from('process_calculator_mappings')
+        .delete()
+        .not('id', 'is', null);
+
+      if (delError) {
+        this.logger.error(
+          `Failed to clear existing mappings: ${delError.message}`,
+          'ProcessesService',
+        );
+        throw new InternalServerErrorException(
+          `Failed to clear existing mappings: ${delError.message}`,
+        );
+      }
+    }
+
+    const records = rows.map((r, i) => ({
+      process_group: r.processGroup,
+      process_route: r.processRoute,
+      operation: r.operation,
+      is_active: true,
+      display_order: i,
+      organization_id: organizationId,
+    }));
+
+    let imported = 0;
+    const CHUNK_SIZE = 200;
+
+    for (let offset = 0; offset < records.length; offset += CHUNK_SIZE) {
+      const chunk = records.slice(offset, offset + CHUNK_SIZE);
+
+      const { data, error } = await client
+        .from('process_calculator_mappings')
+        .upsert(chunk, {
+          onConflict: 'process_group,process_route,operation',
+          ignoreDuplicates: true,
+        })
+        .select('id');
+
+      if (error) {
+        this.logger.error(
+          `Import chunk error at offset ${offset}: ${error.message}`,
+          'ProcessesService',
+        );
+      } else {
+        imported += (data ?? []).length;
+      }
+    }
+
+    const uniqueNames = new Set<string>();
+    const processRecords = rows
+      .filter((r) => {
+        if (uniqueNames.has(r.operation)) return false;
+        uniqueNames.add(r.operation);
+        return true;
+      })
+      .map((r) => ({
+        process_name: r.operation,
+        process_category: r.processRoute,
+        user_id: userId,
+        is_global: false,
+      }));
+
+    if (processRecords.length > 0) {
+      const { data: existingProcs } = await client
+        .from('processes')
+        .select('process_name')
+        .eq('user_id', userId);
+      const existingProcNames = new Set(
+        (existingProcs ?? []).map((p: any) => p.process_name as string),
+      );
+      const newProcessRecords = processRecords.filter(
+        (p) => !existingProcNames.has(p.process_name),
+      );
+
+      if (newProcessRecords.length > 0) {
+        const { error: procError } = await client
+          .from('processes')
+          .insert(newProcessRecords);
+        if (procError) {
+          this.logger.error(
+            `Process auto-create error: ${procError.message}`,
+            'ProcessesService',
+          );
+        } else {
+          this.logger.log(
+            `Auto-created ${newProcessRecords.length} process records from Excel`,
+            'ProcessesService',
+          );
+        }
+      }
+    }
+
+    return { imported, skipped: records.length - imported };
+  }
+
+  async clearAllCalculatorMappings(accessToken: string): Promise<{ deleted: number }> {
+    this.logger.log('Clearing all process calculator mappings', 'ProcessesService');
+
+    const { data, error } = await this.databaseService
+      .getClient(accessToken)
+      .from('process_calculator_mappings')
+      .delete()
+      .not('id', 'is', null)
+      .select('id');
+
+    if (error) {
+      this.logger.error(
+        `Error clearing calculator mappings: ${error.message}`,
+        'ProcessesService',
+      );
+      throw new InternalServerErrorException(
+        `Failed to clear mappings: ${error.message}`,
+      );
+    }
+
+    return { deleted: (data ?? []).length };
+  }
+}

@@ -1,0 +1,639 @@
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { DatabaseService } from '@/common/database/database.service';
+
+interface MaterialStatusUpdate {
+  materialId: string;
+  orderedQuantity?: number;
+  receivedQuantity?: number;
+  inspectedQuantity?: number;
+  approvedQuantity?: number;
+  rejectedQuantity?: number;
+  consumedQuantity?: number;
+  materialStatus?: string;
+  batchNumber?: string;
+  notes?: string;
+}
+
+interface ProductionAlert {
+  id: string;
+  type: string;
+  severity: string;
+  title: string;
+  message: string;
+  impact: string;
+  suggestedAction: string;
+  createdAt: string;
+  source: string;
+  relatedItems?: string[];
+  affectedProcesses?: string[];
+}
+
+@Injectable()
+export class ProductionMaterialTrackingService {
+  constructor(private readonly databaseService: DatabaseService) {}
+
+  async initializeProductionLotMaterials(lotId: string, userId: string): Promise<any[]> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: lotData } = await database
+      .from('production_lots')
+      .select(
+        `
+        id,
+        production_quantity,
+        bom_id,
+        boms!inner(user_id),
+        selected_bom_items:production_lot_bom_items(
+          bom_item_id,
+          bom_item:bom_items(*)
+        )
+      `,
+      )
+      .eq('id', lotId)
+      .eq('boms.user_id', userId)
+      .single();
+
+    if (!lotData) {
+      throw new NotFoundException('Production lot not found');
+    }
+
+    let bomItems = [];
+
+    if (lotData.selected_bom_items && lotData.selected_bom_items.length > 0) {
+      bomItems = lotData.selected_bom_items.map((item: any) => item.bom_item);
+    } else {
+      const { data: allBomItems } = await database
+        .from('bom_items')
+        .select('*')
+        .eq('bom_id', lotData.bom_id);
+      bomItems = allBomItems || [];
+    }
+
+    if (!bomItems || bomItems.length === 0) {
+      return [];
+    }
+
+    const materialInserts = bomItems.map((item) => ({
+      production_lot_id: lotId,
+      bom_item_id: item.id,
+      required_quantity: item.quantity * lotData.production_quantity,
+      material_status: 'planning',
+      criticality: this.determineCriticality(item),
+      estimated_cost: (item.unit_cost || 0) * item.quantity * lotData.production_quantity,
+      specifications: item.description || item.name,
+      lead_time_days: 7,
+    }));
+
+    const { data: materials, error } = await database
+      .from('production_lot_materials')
+      .upsert(materialInserts, { onConflict: 'production_lot_id,bom_item_id' }).select(`
+        *,
+        bom_items!inner(
+          id,
+          name,
+          part_number,
+          description,
+          quantity,
+          unit,
+          unit_cost
+        )
+      `);
+
+    if (error) {
+      throw new BadRequestException(`Failed to initialize materials: ${error.message}`);
+    }
+
+    return materials;
+  }
+
+  async getProductionLotMaterials(lotId: string, userId: string): Promise<any[]> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: selectedBomItems } = await database
+      .from('production_lot_bom_items')
+      .select('bom_item_id')
+      .eq('production_lot_id', lotId);
+
+    let query = database
+      .from('production_lot_materials')
+      .select(
+        `
+        *,
+        bom_items!inner(
+          id,
+          name,
+          part_number,
+          description,
+          quantity,
+          unit,
+          material,
+          unit_cost
+        ),
+        vendors(
+          id,
+          name,
+          company_email
+        )
+      `,
+      )
+      .eq('production_lot_id', lotId);
+
+    if (selectedBomItems && selectedBomItems.length > 0) {
+      const selectedBomItemIds = selectedBomItems.map((item) => item.bom_item_id);
+      query = query.in('bom_item_id', selectedBomItemIds);
+    }
+
+    const { data: materials, error } = await query.order('created_at');
+
+    if (error) {
+      throw new BadRequestException(`Failed to fetch materials: ${error.message}`);
+    }
+
+    const materialsWithHistory = await Promise.all(
+      materials.map(async (material) => {
+        const { data: history } = await database
+          .from('material_tracking_history')
+          .select('*')
+          .eq('production_lot_material_id', material.id)
+          .order('performed_at', { ascending: false })
+          .limit(10);
+
+        return {
+          ...material,
+          trackingHistory: history || [],
+          processImpact: await this.getAffectedProcesses(lotId, material.bom_item_id),
+          alerts: await this.getMaterialAlerts(material.id),
+        };
+      }),
+    );
+
+    return materialsWithHistory;
+  }
+
+  async updateMaterialStatus(
+    materialId: string,
+    updates: MaterialStatusUpdate,
+    userId: string,
+  ): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: material } = await database
+      .from('production_lot_materials')
+      .select(
+        `
+        *,
+        production_lots!inner(
+          boms!inner(user_id)
+        )
+      `,
+      )
+      .eq('id', materialId)
+      .eq('production_lots.boms.user_id', userId)
+      .single();
+
+    if (!material) {
+      throw new NotFoundException('Material not found');
+    }
+
+    const { data: updatedMaterial, error } = await database
+      .from('production_lot_materials')
+      .update({
+        ...updates,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', materialId)
+      .select('*')
+      .single();
+
+    if (error) {
+      throw new BadRequestException(`Failed to update material: ${error.message}`);
+    }
+
+    return updatedMaterial;
+  }
+
+  async getProductionMonitoringData(lotId: string, userId: string): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    await this.verifyLotAccess(lotId, userId);
+
+    const { data: processes } = await database
+      .from('production_processes')
+      .select(
+        `
+        *,
+        process_subtasks(
+          id,
+          status,
+          task_name,
+          estimated_duration_hours,
+          actual_duration_hours
+        )
+      `,
+      )
+      .eq('production_lot_id', lotId)
+      .order('process_sequence');
+
+    const processesWithMaterialReadiness = await Promise.all(
+      (processes || []).map(async (process) => {
+        const materialReadiness = await this.calculateProcessMaterialReadiness(
+          lotId,
+          process.id,
+        );
+        const requiredMaterials = await this.getProcessRequiredMaterials(
+          lotId,
+          process.id,
+        );
+
+        return {
+          ...process,
+          materialReadiness,
+          requiredMaterials,
+          bottlenecks: await this.getProcessBottlenecks(process.id),
+        };
+      }),
+    );
+
+    const overallMetrics = await this.calculateOverallMetrics(lotId);
+
+    const alerts = await this.getProductionAlerts(lotId, userId);
+
+    return {
+      processes: processesWithMaterialReadiness,
+      overallMetrics,
+      alerts,
+      materialSummary: await this.getMaterialSummary(lotId),
+    };
+  }
+
+  async getIntegratedDashboardData(lotId: string, userId: string): Promise<any> {
+    const [lotData, materials, processes, alerts, metrics] = await Promise.all([
+      this.getProductionLotDetails(lotId, userId),
+      this.getProductionLotMaterials(lotId, userId),
+      this.getProductionProcesses(lotId, userId),
+      this.getProductionAlerts(lotId, userId),
+      this.getProductionMetrics(lotId, userId),
+    ]);
+
+    let finalMaterials = materials;
+    if (!materials || materials.length === 0) {
+      try {
+        finalMaterials = await this.initializeProductionLotMaterials(lotId, userId);
+      } catch (error) {
+        finalMaterials = [];
+      }
+    }
+
+    const materialReadiness = this.calculateOverallMaterialReadiness(finalMaterials);
+    const productionProgress = this.calculateProductionProgress(processes);
+    const criticalAlerts = alerts.filter((alert) => alert.severity === 'critical');
+    const integratedAlerts = this.createIntegratedAlerts(
+      finalMaterials,
+      processes,
+      alerts,
+    );
+
+    return {
+      success: true,
+      data: {
+        lot: lotData,
+        materials: finalMaterials,
+        processes,
+        alerts: integratedAlerts,
+        metrics: {
+          productionProgress: isNaN(productionProgress) ? 0 : productionProgress,
+          materialReadiness: isNaN(materialReadiness) ? 0 : materialReadiness,
+          criticalAlerts: criticalAlerts.length,
+          totalAlerts: alerts.length,
+          totalMaterials: finalMaterials.length,
+          materialsApproved: finalMaterials.filter(
+            (m) => m.material_status === 'approved',
+          ).length,
+          blockedProcesses: processes.filter((p) => p.status === 'blocked').length || 0,
+          totalCost: finalMaterials.reduce((sum, m) => sum + (m.estimated_cost || 0), 0),
+          ...metrics,
+        },
+      },
+    };
+  }
+
+  async getProductionAlerts(lotId: string, userId: string): Promise<ProductionAlert[]> {
+    const database = this.databaseService.getUserClient();
+
+    await this.verifyLotAccess(lotId, userId);
+
+    const { data: alerts, error } = await database
+      .from('production_material_alerts')
+      .select('*')
+      .eq('production_lot_id', lotId)
+      .eq('status', 'active')
+      .order('severity', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      throw new BadRequestException(`Failed to fetch alerts: ${error.message}`);
+    }
+
+    return alerts || [];
+  }
+
+  async resolveAlert(
+    alertId: string,
+    resolutionNotes: string,
+    userId: string,
+  ): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: alert, error } = await database
+      .from('production_material_alerts')
+      .update({
+        status: 'resolved',
+        resolved_at: new Date().toISOString(),
+        resolved_by: userId,
+        resolution_notes: resolutionNotes,
+      })
+      .eq('id', alertId)
+      .select('*')
+      .single();
+
+    if (error) {
+      throw new BadRequestException(`Failed to resolve alert: ${error.message}`);
+    }
+
+    return alert;
+  }
+
+  private async verifyLotAccess(lotId: string, userId: string): Promise<void> {
+    const database = this.databaseService.getUserClient();
+
+    const { data } = await database
+      .from('production_lots')
+      .select('boms!inner(user_id)')
+      .eq('id', lotId)
+      .eq('boms.user_id', userId)
+      .single();
+
+    if (!data) {
+      throw new NotFoundException('Production lot not found or access denied');
+    }
+  }
+
+  private determineCriticality(bomItem: any): string {
+    if (bomItem.unit_cost > 1000) return 'critical';
+    if (bomItem.unit_cost > 500) return 'high';
+    if (bomItem.unit_cost > 100) return 'medium';
+    return 'low';
+  }
+
+  private async calculateProcessMaterialReadiness(
+    lotId: string,
+    processId: string,
+  ): Promise<number> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: materials } = await database
+      .from('production_lot_materials')
+      .select('required_quantity, approved_quantity')
+      .eq('production_lot_id', lotId);
+
+    if (!materials || materials.length === 0) return 100;
+
+    const totalRequired = materials.reduce((sum, m) => sum + m.required_quantity, 0);
+    const totalApproved = materials.reduce((sum, m) => sum + m.approved_quantity, 0);
+
+    return totalRequired > 0 ? Math.round((totalApproved / totalRequired) * 100) : 100;
+  }
+
+  private async getProcessRequiredMaterials(
+    lotId: string,
+    processId: string,
+  ): Promise<string[]> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: materials } = await database
+      .from('production_lot_materials')
+      .select('bom_items!inner(part_number)')
+      .eq('production_lot_id', lotId);
+
+    return (
+      materials
+        ?.map((m) => {
+          const bomItem = Array.isArray(m.bom_items) ? m.bom_items[0] : m.bom_items;
+          return bomItem?.part_number;
+        })
+        .filter(Boolean) || []
+    );
+  }
+
+  private async getProcessBottlenecks(processId: string): Promise<string[]> {
+    return [];
+  }
+
+  private async calculateOverallMetrics(lotId: string): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: metrics } = await database
+      .from('production_monitoring_metrics')
+      .select('*')
+      .eq('production_lot_id', lotId)
+      .order('metric_date', { ascending: false })
+      .limit(10);
+
+    return {
+      totalProduced: metrics?.reduce((sum, m) => sum + m.actual_output, 0) || 0,
+      totalAccepted: metrics?.reduce((sum, m) => sum + m.accepted_output, 0) || 0,
+      totalRejected: metrics?.reduce((sum, m) => sum + m.rejected_output, 0) || 0,
+      overallYieldRate: this.calculateYieldRate(metrics || []),
+      averageEfficiency: this.calculateAverageEfficiency(metrics || []),
+    };
+  }
+
+  private calculateYieldRate(metrics: any[]): number {
+    if (!metrics || metrics.length === 0) return 0;
+    const totalProduced = metrics.reduce((sum, m) => sum + m.actual_output, 0);
+    const totalAccepted = metrics.reduce((sum, m) => sum + m.accepted_output, 0);
+    return totalProduced > 0 ? Math.round((totalAccepted / totalProduced) * 100) : 0;
+  }
+
+  private calculateAverageEfficiency(metrics: any[]): number {
+    if (!metrics || metrics.length === 0) return 0;
+    const totalEfficiency = metrics.reduce((sum, m) => sum + m.efficiency_percentage, 0);
+    return Math.round(totalEfficiency / metrics.length);
+  }
+
+  private async getMaterialSummary(lotId: string): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: materials } = await database
+      .from('production_lot_materials')
+      .select('material_status, criticality, required_quantity, approved_quantity')
+      .eq('production_lot_id', lotId);
+
+    const summary = {
+      total: materials?.length || 0,
+      critical: materials?.filter((m) => m.criticality === 'critical').length || 0,
+      approved: materials?.filter((m) => m.material_status === 'approved').length || 0,
+      inUse: materials?.filter((m) => m.material_status === 'in_use').length || 0,
+      totalCost: materials?.reduce((sum, m) => sum + m.required_quantity * 10, 0) || 0,
+    };
+
+    return summary;
+  }
+
+  private async getAffectedProcesses(
+    lotId: string,
+    bomItemId: string,
+  ): Promise<string[]> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: processes } = await database
+      .from('production_processes')
+      .select('process_name')
+      .eq('production_lot_id', lotId);
+
+    return (
+      processes?.map((p) => p.process_name) || [
+        'Material Preparation',
+        'Assembly',
+        'Quality Control',
+      ]
+    );
+  }
+
+  private async getMaterialAlerts(materialId: string): Promise<any[]> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: alerts } = await database
+      .from('production_material_alerts')
+      .select('*')
+      .eq('production_lot_material_id', materialId)
+      .eq('status', 'active');
+
+    return alerts || [];
+  }
+
+  private async getProductionLotDetails(lotId: string, userId: string): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    const { data: lot } = await database
+      .from('production_lots')
+      .select(
+        `
+        *,
+        boms!inner(
+          id,
+          name,
+          version,
+          user_id
+        )
+      `,
+      )
+      .eq('id', lotId)
+      .eq('boms.user_id', userId)
+      .single();
+
+    return lot;
+  }
+
+  private async getProductionProcesses(lotId: string, userId: string): Promise<any[]> {
+    const database = this.databaseService.getUserClient();
+
+    await this.verifyLotAccess(lotId, userId);
+
+    const { data: processes } = await database
+      .from('production_processes')
+      .select('*')
+      .eq('production_lot_id', lotId)
+      .order('process_sequence');
+
+    return processes || [];
+  }
+
+  private async getProductionMetrics(lotId: string, userId: string): Promise<any> {
+    const database = this.databaseService.getUserClient();
+
+    await this.verifyLotAccess(lotId, userId);
+
+    const { data: metrics } = await database
+      .from('production_monitoring_metrics')
+      .select('*')
+      .eq('production_lot_id', lotId)
+      .order('metric_date', { ascending: false })
+      .limit(30);
+
+    return this.processMetricsData(metrics || []);
+  }
+
+  private calculateOverallMaterialReadiness(materials: any[]): number {
+    if (!materials || materials.length === 0) return 0;
+
+    const totalRequired = materials.reduce(
+      (sum, m) => sum + (m.required_quantity || 0),
+      0,
+    );
+    const totalApproved = materials.reduce(
+      (sum, m) => sum + (m.approved_quantity || 0),
+      0,
+    );
+
+    return totalRequired > 0 ? Math.round((totalApproved / totalRequired) * 100) : 0;
+  }
+
+  private calculateProductionProgress(processes: any[]): number {
+    if (!processes || processes.length === 0) return 0;
+
+    const totalProgress = processes.reduce(
+      (sum, p) => sum + (p.completion_percentage || 0),
+      0,
+    );
+    return processes.length > 0 ? Math.round(totalProgress / processes.length) : 0;
+  }
+
+  private createIntegratedAlerts(
+    materials: any[],
+    processes: any[],
+    alerts: any[],
+  ): ProductionAlert[] {
+    const integratedAlerts: ProductionAlert[] = [...alerts];
+
+    materials.forEach((material) => {
+      if (material.approved_quantity < material.required_quantity * 0.8) {
+        integratedAlerts.push({
+          id: `material-${material.id}`,
+          type: 'MATERIAL',
+          severity:
+            material.approved_quantity < material.required_quantity * 0.5
+              ? 'CRITICAL'
+              : 'HIGH',
+          title: `Material Shortage: ${material.bom_items.name}`,
+          message: `Only ${material.approved_quantity} of ${material.required_quantity} required units available`,
+          impact: 'Production may be delayed if not addressed',
+          suggestedAction: 'Order additional material or adjust production schedule',
+          createdAt: new Date().toISOString(),
+          source: 'BOM',
+          relatedItems: [material.bom_items.part_number],
+          affectedProcesses: material.processImpact || [],
+        });
+      }
+    });
+
+    return integratedAlerts.sort((a, b) => {
+      const severityOrder: Record<string, number> = {
+        CRITICAL: 4,
+        HIGH: 3,
+        MEDIUM: 2,
+        LOW: 1,
+      };
+      return (severityOrder[b.severity] || 0) - (severityOrder[a.severity] || 0);
+    });
+  }
+
+  private processMetricsData(metrics: any[]): any {
+    return {
+      totalEntries: metrics.length,
+      averageEfficiency: this.calculateAverageEfficiency(metrics),
+      qualityRate: this.calculateYieldRate(metrics),
+      totalDowntime: metrics.reduce((sum, m) => sum + (m.downtime_hours || 0), 0),
+    };
+  }
+}

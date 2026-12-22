@@ -1,0 +1,250 @@
+'use client';
+
+import { useMemo } from 'react';
+
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+
+interface BOMItem {
+  id: string;
+  partNumber: string;
+  description: string;
+  itemType: 'assembly' | 'sub_assembly' | 'child_part';
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+interface BOM {
+  id: string;
+  name: string;
+  items: BOMItem[];
+}
+
+interface BOMSelectionCardProps {
+  boms: BOM[];
+  selectedBomId: string;
+  selectedPartNumber: string;
+  searchTerm: string;
+  statusFilter: string;
+  typeFilter: string;
+  onBomChange: (bomId: string) => void;
+  onPartChange: (partNumber: string) => void;
+  onSearchChange: (search: string) => void;
+  onStatusFilterChange: (status: string) => void;
+  onTypeFilterChange: (type: string) => void;
+}
+
+export function BOMSelectionCard({
+  boms,
+  selectedBomId,
+  selectedPartNumber,
+  searchTerm,
+  statusFilter,
+  typeFilter,
+  onBomChange,
+  onPartChange,
+  onSearchChange,
+  onStatusFilterChange,
+  onTypeFilterChange,
+}: BOMSelectionCardProps) {
+  const selectedBom = boms.find((b) => b.id === selectedBomId);
+
+  const filteredItems = useMemo(() => {
+    if (!selectedBom) return [];
+
+    return selectedBom.items.filter((item) => {
+      const matchesSearch =
+        searchTerm === '' ||
+        item.partNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.description.toLowerCase().includes(searchTerm.toLowerCase());
+
+      const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
+      const matchesType = typeFilter === 'all' || item.itemType === typeFilter;
+
+      return matchesSearch && matchesStatus && matchesType;
+    });
+  }, [selectedBom, searchTerm, statusFilter, typeFilter]);
+
+  const totalItems = selectedBom?.items.length || 0;
+  const completedItems =
+    selectedBom?.items.filter((i) => i.status === 'completed').length || 0;
+  return (
+    <div className="card border rounded-lg overflow-hidden bg-card">
+      <div className="border-b bg-muted/40 py-2 px-3">
+        <div className="flex items-center justify-between">
+          <h6 className="m-0 text-sm font-semibold text-foreground">
+            BOM & Part Selection
+          </h6>
+          {selectedBomId && (
+            <Badge variant="secondary" className="text-xs">
+              {filteredItems.length}/{totalItems} parts
+            </Badge>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-card p-3 space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
+          <div className="lg:col-span-2">
+            <label className="text-xs font-semibold text-muted-foreground mb-1.5 block">
+              Select BOM
+            </label>
+            <Select value={selectedBomId} onValueChange={onBomChange}>
+              <SelectTrigger className="h-9 bg-background border-2">
+                <SelectValue placeholder="Choose a BOM to begin..." />
+              </SelectTrigger>
+              <SelectContent>
+                {boms.map((bom) => (
+                  <SelectItem key={bom.id} value={bom.id}>
+                    {bom.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {selectedBomId && (
+            <>
+              <div className="bg-primary/10 dark:bg-primary/50 rounded-lg p-2 border border-primary/40 dark:border-primary/40">
+                <p className="text-[10px] font-medium text-primary dark:text-primary">
+                  Total Items
+                </p>
+                <p className="text-sm font-bold text-primary dark:text-primary">
+                  {totalItems}
+                </p>
+              </div>
+              <div className="bg-success/10 rounded-lg p-2 border border-success/30">
+                <p className="text-[10px] font-medium text-success">Completed</p>
+                <p className="text-sm font-bold text-success">{completedItems}</p>
+              </div>
+            </>
+          )}
+        </div>
+
+        {selectedBomId && (
+          <>
+            <div className="bg-muted/50 rounded-lg p-2 border">
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-2">
+                <div className="md:col-span-3">
+                  <Input
+                    placeholder="Search parts by number or description..."
+                    value={searchTerm}
+                    onChange={(e) => onSearchChange(e.target.value)}
+                    className="h-8 bg-background text-xs"
+                  />
+                </div>
+
+                <div className="md:col-span-1.5">
+                  <Select value={statusFilter} onValueChange={onStatusFilterChange}>
+                    <SelectTrigger className="h-8 bg-background text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Status</SelectItem>
+                      <SelectItem value="pending">Pending</SelectItem>
+                      <SelectItem value="in_progress">In Progress</SelectItem>
+                      <SelectItem value="completed">Completed</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="md:col-span-1.5">
+                  <Select value={typeFilter} onValueChange={onTypeFilterChange}>
+                    <SelectTrigger className="h-8 bg-background text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Types</SelectItem>
+                      <SelectItem value="assembly">
+                        <Badge variant="default" className="text-[9px]">
+                          Assembly
+                        </Badge>
+                      </SelectItem>
+                      <SelectItem value="sub_assembly">
+                        <Badge variant="secondary" className="text-[9px]">
+                          Sub-Assembly
+                        </Badge>
+                      </SelectItem>
+                      <SelectItem value="child_part">
+                        <Badge variant="outline" className="text-[9px]">
+                          Child Part
+                        </Badge>
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-accent/20 rounded-lg p-2 border border-primary/20">
+              <label className="text-xs font-semibold text-foreground mb-2 flex items-center justify-between">
+                <span>Select Part to Create Process Plan</span>
+                <Badge variant="outline" className="text-[9px]">
+                  {filteredItems.length} results
+                </Badge>
+              </label>
+              <Select value={selectedPartNumber} onValueChange={onPartChange}>
+                <SelectTrigger className="h-8 bg-background border-2 text-xs">
+                  <SelectValue placeholder="Choose a part from filtered results..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {filteredItems.length === 0 ? (
+                    <div className="p-3 text-center">
+                      <p className="text-xs text-muted-foreground">
+                        No parts match your filters
+                      </p>
+                    </div>
+                  ) : (
+                    filteredItems.map((item) => (
+                      <SelectItem key={item.id} value={item.partNumber}>
+                        <div className="flex items-center gap-2">
+                          <Badge
+                            variant={
+                              item.itemType === 'assembly'
+                                ? 'default'
+                                : item.itemType === 'sub_assembly'
+                                  ? 'secondary'
+                                  : 'outline'
+                            }
+                            className="text-[8px] px-1 py-0"
+                          >
+                            {item.itemType === 'assembly'
+                              ? 'ASM'
+                              : item.itemType === 'sub_assembly'
+                                ? 'SUB'
+                                : 'PRT'}
+                          </Badge>
+                          <span className="font-medium text-xs">{item.partNumber}</span>
+                          <span className="text-muted-foreground text-xs">
+                            - {item.description}
+                          </span>
+                        </div>
+                      </SelectItem>
+                    ))
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+          </>
+        )}
+
+        {boms.length === 0 && (
+          <div className="text-center py-6 px-4">
+            <p className="text-sm font-medium text-muted-foreground mb-1">
+              No BOMs Available
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Create a BOM in your project to start process planning
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

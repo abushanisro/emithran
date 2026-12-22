@@ -1,0 +1,4 @@
+/backend/migrations/                        @abushanisro
+/backend/src/common/guards/                 @abushanisro
+/backend/src/common/authz/                  @abushanisro
+/backend/scripts/rls-bypass-baseline.json   @abushanisro

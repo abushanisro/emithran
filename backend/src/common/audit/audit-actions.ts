@@ -1,0 +1,42 @@
+export const AUDIT_ACTIONS = {
+  'upload.created': ['fileName', 'sizeBytes', 'duplicate'],
+  'upload.completed': ['fileName', 'parts', 'items', 'durationMs'],
+  'upload.failed': ['fileName', 'errorCode'],
+  'upload.approved': ['fileName', 'bomId'],
+  'calculator_field_override.set': [
+    'calculator',
+    'field',
+    'value',
+    'reason',
+    'previousValue',
+  ],
+  'calculator_field_override.cleared': [
+    'calculator',
+    'field',
+    'previousValue',
+    'previousReason',
+  ],
+  'file.deleted': ['fileType'],
+  'bom.deleted': ['name'],
+  'bom_item.deleted': ['name', 'itemType'],
+  'bom_item.force_deleted': ['name', 'lotMaterials', 'lots'],
+  'fx_rate.changed': ['currency', 'previousRate', 'rate', 'reason', 'confirmed'],
+  'quote_rates.changed': [
+    'location',
+    'rates',
+    'previousRates',
+    'previousSource',
+    'reason',
+  ],
+  'quote_rates.cleared': ['location', 'previousRates'],
+  'reference_data.purged': ['dataset', 'deleted'],
+  'cost.applied': ['route', 'custom'],
+  'export.generated': ['kind', 'rows'],
+  'rfq.sent': ['recipients'],
+  'member.added': ['role'],
+  'member.removed': ['role'],
+  'member.role_changed': ['role', 'previousRole'],
+  'auth.forbidden': ['reason'],
+} as const satisfies Record<string, readonly string[]>;
+
+export type AuditAction = keyof typeof AUDIT_ACTIONS;

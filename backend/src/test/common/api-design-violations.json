@@ -1,0 +1,3 @@
+[
+  "PUT /supplier-nominations/:id/capability-scores/:criteriaId/:vendorId # depth"
+]

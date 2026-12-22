@@ -1,0 +1,44 @@
+name: emithran-app-local
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports: ["127.0.0.1:${LOCAL_PG_PORT:-54322}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  postgrest:
+    image: postgrest/postgrest@sha256:ffef8afee67c1496cf617f21720073295ea5cf8809e8b9b9c1adbb58853f68fe
+    profiles: [api]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGRST_DB_URI: postgres://authenticator:authpw@postgres:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_EXTRA_SEARCH_PATH: public, extensions
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${DB_JWT_SECRET:?run local:use first, it creates DB_JWT_SECRET}
+      PGRST_SERVER_HOST: 0.0.0.0
+    ports: ["127.0.0.1:${LOCAL_API_PORT:-3001}:3000"]
+
+  storage:
+    image: chrislusf/seaweedfs@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    restart: unless-stopped
+    command: ["server", "-s3", "-s3.config=/s3.json", "-dir=/data"]
+    ports: ["127.0.0.1:${LOCAL_S3_PORT:-8333}:8333"]
+    volumes:
+      - ./backend/test/storage/s3.json:/s3.json:ro
+      - storage-data:/data
+
+volumes:
+  pgdata:
+  storage-data:

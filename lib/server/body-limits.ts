@@ -1,0 +1,5 @@
+const MIB = 1024 * 1024;
+
+export const MAX_REQUEST_BODY_BYTES = 52 * MIB;
+
+export const PROXY_CLIENT_MAX_BODY_BYTES = MAX_REQUEST_BODY_BYTES + MIB;

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json.schemastore.org/nest-cli",
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "src",
+  "compilerOptions": {
+    "tsConfigPath": "tsconfig.build.json",
+    "deleteOutDir": true,
+    "builder": "swc",
+    "typeCheck": false,
+    "assets": [
+      {
+        "include": "modules/bom-items/costing/plastic-molding/reference/*.csv",
+        "watchAssets": true
+      },
+      {
+        "include": "**/*.json",
+        "exclude": "test/**",
+        "watchAssets": true
+      }
+    ],
+    "watchAssets": false
+  }
+}

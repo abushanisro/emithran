@@ -1,0 +1,236 @@
+export type MachineLibraryDetailGroup = {
+  title: string;
+  entries: { key: string; label: string; value: string }[];
+};
+
+const ALREADY_SHOWN = new Set([
+  'name',
+  'description',
+  'categoryDataNote',
+  'laborRateUsdHr',
+  'directOverheadRateUsdHr',
+  'indirectOverheadRateUsdHr',
+  'numberOfOperators',
+  'wageGradeName',
+  'machineCategory',
+  'machinePriceUsd',
+  'setupTimeHr',
+  'primaryId',
+  'laborRateUsdPerHr',
+  'directOverheadRateUsdPerHr',
+  'indirectOverheadRateUsdPerHr',
+]);
+
+const LABEL_OVERRIDES: Record<string, string> = {
+  strokesPerMin: 'Strokes Per Minute',
+  pressureNMm2: 'Pressure (N/mm²)',
+  rapidTraverseRateMmMin: 'Rapid Traverse Rate (mm/min)',
+  rollingSpeedMmS: 'Rolling Speed (mm/s)',
+  nibbleRateCyclesMin: 'Nibble Rate (cycles/min)',
+  punchRateCyclesMin: 'Punch Rate (cycles/min)',
+  massCoeffHandlingTimeSKg: 'Mass Coeff Handling Time (s/kg)',
+  perimeterAllowanceSPerMm: 'Perimeter Allowance (s/mm)',
+  maxRpmRevMin: 'Max RPM (rev/min)',
+  abrasiveFlowRateKgMin: 'Abrasive Flow Rate (kg/min)',
+  machineManufacturerLocation: 'Reference Data Sourced From',
+  isPreferred: 'Preferred Machine',
+};
+
+const UNIT_SUFFIXES: Record<string, string> = {
+  Mm: 'mm',
+  S: 's',
+  Kn: 'kN',
+  Kw: 'kW',
+  Hr: 'hr',
+  Mpa: 'MPa',
+  Min: 'min',
+  Grams: 'g',
+  Kg: 'kg',
+  Usd: '$',
+};
+
+function splitCamel(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(' ')
+    .filter(Boolean);
+}
+
+function toLabel(key: string): string {
+  if (LABEL_OVERRIDES[key]) return LABEL_OVERRIDES[key];
+  let words = splitCamel(key);
+  let unit: string | null = null;
+  const last = words[words.length - 1] ?? '';
+  if (UNIT_SUFFIXES[last]) {
+    unit = UNIT_SUFFIXES[last];
+    words = words.slice(0, -1);
+  }
+  words = words.map((w) => w.charAt(0).toUpperCase() + w.slice(1));
+  let label = words.join(' ');
+  if (unit) label += ` (${unit})`;
+  return label;
+}
+
+function formatValue(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '-';
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  if (Array.isArray(v)) return v.join(', ') || '-';
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(2);
+  return String(v);
+}
+
+const RATE_LABOUR_FIELDS = new Set([
+  'laborRateUsdHr',
+  'laborRateUsdPerHr',
+  'directOverheadRateUsdHr',
+  'directOverheadRateUsdPerHr',
+  'indirectOverheadRateUsdHr',
+  'indirectOverheadRateUsdPerHr',
+  'overheadMultiplier',
+  'numberOfOperators',
+  'laborTimeStandard',
+  'wageGradeName',
+  'workCenterLaborRateFactor',
+  'setupTimeHr',
+  'specialToolSetupHr',
+]);
+
+const OWNERSHIP_FIELDS = new Set([
+  'machinePriceUsd',
+  'machineLifeYr',
+  'machineUptimePct',
+  'avgUtilization',
+  'goodPartYield',
+  'annualMaintenanceFactorPct',
+  'installationFactorPct',
+  'salvageValueFactorPct',
+  'suppliesCostUsdYr',
+  'suppliesCostUsdPerHr',
+  'footprintAllowanceFactor',
+  'machinePowerKw',
+  'powerWatts',
+  'machineLengthMm',
+  'machineWidthMm',
+  'weightKg',
+]);
+
+function groupOf(key: string): string {
+  const lower = key.toLowerCase();
+  if (RATE_LABOUR_FIELDS.has(key)) return 'Rates & Labour';
+  if (OWNERSHIP_FIELDS.has(key)) return 'Ownership & Economics';
+  if (
+    [
+      'machineCategory',
+      'isPreferred',
+      'machineManufacturerLocation',
+      'deNestingMethod',
+      'note',
+    ].includes(key)
+  ) {
+    return 'Identity & Provenance';
+  }
+  if (lower.startsWith('maxthickness') || key === 'steelThicknessMm')
+    return 'Thickness & Material Limits';
+  if (
+    /(bed[A-Z]|presstable|sheet[A-Z]|rollwidth|nominalsheet|shutheight|trimstrip|straightlength|maxsheet|maxpart)/.test(
+      lower,
+    )
+  ) {
+    return 'Geometry & Envelope';
+  }
+  if (/(costusd|tooloverlap|toolchangetime|toolsetup)/.test(lower))
+    return 'Tooling & Costs';
+  if (
+    /(cycletime|speed|rate|coeff|strokesper|prebend|nozzledelay|shuttletime)/.test(lower)
+  )
+    return 'Cycle Time & Speed';
+  if (/(abrasive|orifice|mixingtube|pressurenmm2)/.test(lower)) return 'Waterjet Process';
+  if (/(nibble|punchsize|numberoftoolstations)/.test(lower))
+    return 'Punch / Nibble Process';
+  if (
+    /(bendlength|formdepth|multipass|singlepass|radiustothickness|pairedform)/.test(lower)
+  )
+    return 'Bend / Form Process';
+  if (/(pressforce|presscycle)/.test(lower)) return 'Press Process';
+  return 'Other Process Parameters';
+}
+
+const GROUP_ORDER = [
+  'Identity & Provenance',
+  'Rates & Labour',
+  'Ownership & Economics',
+  'Geometry & Envelope',
+  'Thickness & Material Limits',
+  'Cycle Time & Speed',
+  'Bend / Form Process',
+  'Press Process',
+  'Punch / Nibble Process',
+  'Waterjet Process',
+  'Tooling & Costs',
+  'Other Process Parameters',
+];
+
+function flattenRaw(raw: Record<string, any>): Record<string, any> {
+  const flat: Record<string, any> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      Object.assign(flat, flattenRaw(value));
+    } else {
+      flat[key] = value;
+    }
+  }
+  return flat;
+}
+
+const SPECS_SOURCE_KEYS = ['source', 'pressDataSource'];
+
+export function specsReferenceDetail(
+  specs: Record<string, any> | null | undefined,
+  fallbackSourceKey?: string | null,
+): { found: boolean; sourceKey: string | null; raw: Record<string, any> | null } {
+  if (!specs || typeof specs !== 'object' || Array.isArray(specs))
+    return { found: false, sourceKey: null, raw: null };
+  const raw: Record<string, any> = {};
+  let source: string | null = null;
+  for (const [k, v] of Object.entries(specs)) {
+    if (SPECS_SOURCE_KEYS.includes(k)) source ??= typeof v === 'string' ? v : null;
+    else raw[k] = v;
+  }
+  if (Object.keys(raw).length === 0) return { found: false, sourceKey: null, raw: null };
+  return { found: true, sourceKey: source ?? fallbackSourceKey ?? null, raw };
+}
+
+export function groupMachineLibraryDetail(
+  raw: Record<string, any> | null | undefined,
+  alreadyShownElsewhere?: Record<string, number | string | undefined>,
+  options?: {
+    includeCoreFields?: boolean;
+  },
+): MachineLibraryDetailGroup[] {
+  if (!raw) return [];
+  const extraSkip = new Set(
+    Object.entries(alreadyShownElsewhere ?? {})
+      .filter(([, v]) => v !== undefined && v !== null)
+      .map(([k]) => k),
+  );
+
+  const byGroup = new Map<string, MachineLibraryDetailGroup>();
+  const suppressed = options?.includeCoreFields
+    ? new Set(['name', 'description', 'primaryId', 'categoryDataNote'])
+    : ALREADY_SHOWN;
+
+  for (const [key, value] of Object.entries(flattenRaw(raw))) {
+    if (suppressed.has(key) || extraSkip.has(key)) continue;
+    if (value === null || value === undefined || value === '') continue;
+    const group = groupOf(key);
+    if (!byGroup.has(group)) byGroup.set(group, { title: group, entries: [] });
+    byGroup
+      .get(group)!
+      .entries.push({ key, label: toLabel(key), value: formatValue(value) });
+  }
+
+  return GROUP_ORDER.map((g) => byGroup.get(g)).filter(
+    (g): g is MachineLibraryDetailGroup => !!g && g.entries.length > 0,
+  );
+}

@@ -1,0 +1,58 @@
+FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS base
+
+FROM base AS deps
+RUN apk add --no-cache libc6-compat
+WORKDIR /app
+
+COPY package.json package-lock.json* ./
+RUN npm ci --legacy-peer-deps
+
+FROM base AS builder
+WORKDIR /app
+
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+
+ENV NEXT_TELEMETRY_DISABLED=1
+ARG NEXT_PUBLIC_API_GATEWAY_URL
+ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_MAX_UPLOAD_MB
+ARG NEXT_PUBLIC_AUTH0_SSO_CONNECTION
+ARG NEXT_PUBLIC_DISABLED_MODULES
+ARG NEXT_PUBLIC_PROCESS_GROUPS
+ENV NEXT_PUBLIC_API_GATEWAY_URL=${NEXT_PUBLIC_API_GATEWAY_URL}
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+ENV NEXT_PUBLIC_MAX_UPLOAD_MB=${NEXT_PUBLIC_MAX_UPLOAD_MB}
+ENV NEXT_PUBLIC_AUTH0_SSO_CONNECTION=${NEXT_PUBLIC_AUTH0_SSO_CONNECTION}
+ENV NEXT_PUBLIC_DISABLED_MODULES=${NEXT_PUBLIC_DISABLED_MODULES}
+ENV NEXT_PUBLIC_PROCESS_GROUPS=${NEXT_PUBLIC_PROCESS_GROUPS}
+
+RUN npm run build
+
+FROM base AS runner-base
+RUN apk upgrade --no-cache && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
+FROM runner-base AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN addgroup --system --gid 1001 nodejs
+RUN adduser --system --uid 1001 nextjs
+
+COPY --from=builder /app/public ./public
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+
+RUN mkdir -p .next
+RUN chown nextjs:nodejs .next
+
+USER nextjs
+
+EXPOSE 3000
+
+ENV PORT=3000
+ENV HOSTNAME="0.0.0.0"
+
+CMD ["node", "server.js"]

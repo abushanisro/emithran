@@ -1,0 +1,65 @@
+import { apiConfig } from '@/lib/api/config';
+import { sessionSource } from '@/lib/auth/session-source';
+
+import { isSessionIdleBody } from './policy';
+
+import type { ServerResult } from './controller';
+
+type SessionResponse = {
+  error?: { code?: string };
+  data?: { policy?: unknown; enforced?: boolean };
+} | null;
+
+const NOTICE_KEY = 'emithran.sessionIdle.signedOutNotice';
+
+async function call(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+): Promise<ServerResult> {
+  try {
+    const res = await fetch(`${apiConfig.endpoints.api.v1}/auth/session${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? null : JSON.stringify(body),
+      cache: 'no-store',
+    });
+    const json = (await res.json().catch(() => null)) as SessionResponse;
+    if (res.status === 401 && isSessionIdleBody(json)) return { ok: false, idle: true };
+    if (!res.ok) return { ok: false, idle: false };
+    return { ok: true, policy: json?.data?.policy, enforced: json?.data?.enforced };
+  } catch {
+    return { ok: false, idle: false };
+  }
+}
+
+export const fetchSessionStatus = () => call('GET', '');
+export const sendSessionHeartbeat = (kind: 'user' | 'job') =>
+  call('POST', '/activity', { kind });
+
+export async function signOutForInactivity(): Promise<void> {
+  try {
+    const here = window.location.pathname + window.location.search;
+    if (here !== '/' && !here.startsWith('/auth'))
+      sessionStorage.setItem('redirectAfterAuth', here);
+    sessionStorage.setItem(NOTICE_KEY, '1');
+  } catch {
+    // storage blocked: still sign out
+  }
+  try {
+    await sessionSource.signOutThisDevice();
+  } catch {
+    // the server has already ended the session or will on the next request
+  }
+  window.location.replace('/auth');
+}
+
+export function consumeInactivitySignOutNotice(): boolean {
+  try {
+    if (sessionStorage.getItem(NOTICE_KEY) !== '1') return false;
+    sessionStorage.removeItem(NOTICE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}

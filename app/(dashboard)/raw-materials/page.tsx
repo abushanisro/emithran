@@ -1,0 +1,1459 @@
+'use client';
+
+import { useState, useRef } from 'react';
+import { toast } from 'sonner';
+
+import { RawMaterialEditForm } from '@/components/features/raw-materials/RawMaterialEditForm';
+import { RawMaterialPropertiesDialog } from '@/components/features/raw-materials/RawMaterialPropertiesDialog';
+import { StockPricesCard } from '@/components/features/raw-materials/StockPricesCard';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { EmptyState } from '@/components/ui/empty-state';
+import {
+  Plus,
+  Upload,
+  Search,
+  ArrowUpDown,
+  Download,
+  Trash2,
+  AlertTriangle,
+  Pencil,
+  FileSpreadsheet,
+} from '@/components/ui/icons';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { TableSkeleton } from '@/components/ui/loading-skeleton';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { useExchangeRates } from '@/lib/api/hooks/useExchangeRates';
+import {
+  useRawMaterials,
+  useRawMaterialFilterOptions,
+  useStockForms,
+  useUploadRawMaterialsExcel,
+  useCreateRawMaterial,
+  useDeleteRawMaterial,
+  useDeleteAllRawMaterials,
+  type RawMaterial,
+} from '@/lib/api/hooks/useRawMaterials';
+import {
+  CURRENCY_SYMBOLS,
+  COUNTRY_LABELS,
+  MATERIAL_SHAPE_LABELS,
+  type Currency,
+  type Country,
+  type MaterialShape,
+  getCurrencyForCountry,
+} from '@/lib/constants/materials';
+import { useMaterialFilters } from '@/lib/hooks/useMaterialFilters';
+import {
+  COST_REGION_LABELS,
+  indiaPriceProvenance,
+  shownPrice,
+  stockLocationOf,
+  type CostRegion,
+} from '@/lib/raw-materials/price-display';
+
+export default function RawMaterialsPage() {
+  const {
+    filters,
+    queryFilters,
+    setSearch,
+    setMaterialGroup,
+    setMaterialClass,
+    setSorting,
+    setPagination,
+    clearFilters,
+  } = useMaterialFilters({
+    initialFilters: {
+      sortBy: 'material',
+      sortOrder: 'asc',
+      page: 1,
+      limit: 100,
+    },
+    autoSyncCurrency: true,
+  });
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [editDialogOpen, setEditDialogOpen] = useState(false);
+  const [propertiesMaterial, setPropertiesMaterial] = useState<{
+    id: string;
+    name: string;
+    material: RawMaterial;
+  } | null>(null);
+  const [deleteAllDialogOpen, setDeleteAllDialogOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [editingMaterial, setEditingMaterial] = useState<RawMaterial | null>(null);
+  const [costRegion, setCostRegion] = useState<CostRegion>('usa');
+  const [newMaterial, setNewMaterial] = useState({
+    materialGroup: '',
+    material: '',
+    materialGrade: '',
+    materialType: '',
+    materialDescription: '',
+    densityKgM3: '',
+    unitCost: '',
+    country: '',
+    currency: 'USD' as Currency,
+    shape: '' as MaterialShape | '',
+
+    density: '',
+    ultimate_tensile_strength: '',
+    yield_tensile_strength: '',
+    shearing_strength: '',
+
+    astm_standard: '',
+    din_standard: '',
+    en_standard: '',
+    jis_standard: '',
+
+    regrinding: '',
+    regrindingPercentage: '',
+    clampingPressureMpa: '',
+    ejectDeflectionTempC: '',
+    meltingTempC: '',
+    moldTempC: '',
+    specificHeatMelt: '',
+    thermalConductivityMelt: '',
+  });
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const CONFIRM_DELETE_TEXT = 'delete';
+
+  const { data: exchangeRates } = useExchangeRates();
+  const inrPerUsd = exchangeRates?.USD ?? null;
+  const stockLocation = stockLocationOf(costRegion);
+
+  const regionCostUsd = (material: RawMaterial): number | undefined => {
+    const costMap: Record<CostRegion, number | undefined> = {
+      india: material.costIndia,
+      usa: material.costUsa,
+      china: material.costChina,
+      mexico: material.costMexico,
+      france: material.costFrance,
+      germany: material.costGermany,
+      w_europe: material.costWEurope,
+      e_europe: material.costEEurope,
+    };
+    return costMap[costRegion];
+  };
+
+  const renderCostDisplay = (material: RawMaterial) => {
+    const shown = shownPrice(regionCostUsd(material), costRegion, inrPerUsd);
+    if (!shown) return '-';
+    const provenance = costRegion === 'india' ? indiaPriceProvenance(material) : null;
+    return (
+      <div className="flex flex-col items-end gap-0.5" title={provenance?.detail}>
+        <span>
+          {shown.primary}
+          {shown.secondary && (
+            <span className="ml-1.5 font-normal text-muted-foreground">
+              {shown.secondary}
+            </span>
+          )}
+        </span>
+        {provenance && (
+          <span className="font-sans text-[10px] font-normal text-muted-foreground">
+            {provenance.line}
+          </span>
+        )}
+        {provenance?.stale && (
+          <span className="rounded bg-amber-100 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-900">
+            {provenance.stale}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const getEnhancedQuery = () => {
+    const enhancedQuery = { ...queryFilters };
+
+    const {
+      country,
+      currency,
+      shape,
+      minCost,
+      maxCost,
+      minDensity,
+      maxDensity,
+      minMeltingTemp,
+      maxMeltingTemp,
+      ...supportedQuery
+    } = enhancedQuery;
+
+    return supportedQuery;
+  };
+
+  const { data: rawMaterialsData, isLoading } = useRawMaterials({
+    ...getEnhancedQuery(),
+    ...(stockLocation ? { stockLocation } : {}),
+  });
+  const { data: filterOptions } = useRawMaterialFilterOptions();
+  const { data: stockForms } = useStockForms();
+  const uploadMutation = useUploadRawMaterialsExcel();
+  const createMutation = useCreateRawMaterial();
+  const deleteMutation = useDeleteRawMaterial();
+  const deleteAllMutation = useDeleteAllRawMaterials();
+
+  const rawMaterials = rawMaterialsData?.items || [];
+  const totalCount = rawMaterialsData?.total || 0;
+  const currentPage = filters.page ?? 1;
+  const pageSize = filters.limit ?? 100;
+
+  const filteredMaterials = rawMaterials;
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      setSelectedFile(file);
+    }
+  };
+
+  const handleUpload = () => {
+    if (!selectedFile) {
+      toast.error('Please select a file first');
+      return;
+    }
+
+    uploadMutation.mutate(selectedFile, {
+      onSuccess: () => {
+        setUploadDialogOpen(false);
+        setSelectedFile(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+      },
+    });
+  };
+
+  const downloadTemplate = () => {
+    const headers = [
+      'MaterialGroup',
+      'Material',
+      'MaterialType',
+      'MaterialDescription',
+      'Shape',
+      'Country',
+      'Currency',
+      'Density',
+      'UltimateTensileStrength',
+      'YeildTensileStrength',
+      'ShearingStrength',
+      'ASTM Standard',
+      'DIN Standard',
+      'EN Standard',
+      'JIS Standard',
+      'Regrinding',
+      'Regrinding%',
+      'Clamping Pressure (MPa)',
+      'Eject Deflection Temp (°C)',
+      'Melting Temp (°C)',
+      'Mold Temp (°C)',
+      'Density (kg/m³)',
+      'Specific Heat of Melt (J / g * °C)',
+      'Thermal Conductivity of Melt (Watts / m * °C)',
+      'Unit Cost ($)',
+      'Year',
+    ];
+    const sampleRows = [
+      [
+        'Ferrous & Non-Ferrous',
+        'Carbon Steel',
+        'Carbon Steel',
+        'Low carbon steel for structural applications',
+        'BARS',
+        'USA',
+        'USD',
+        '7.85',
+        '520',
+        '350',
+        '315',
+        'ASTM A36',
+        'DIN St37',
+        'EN S235JR',
+        'JIS SS400',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '45.50',
+        '2024',
+      ],
+      [
+        'Plastic & Rubber',
+        'Acrylonitrile Butadiene Styrene',
+        'Thermoplastic',
+        'High-impact ABS plastic for automotive applications',
+        'GRANULES',
+        'USA',
+        'USD',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        'Yes',
+        '10',
+        '49.4',
+        '85',
+        '240',
+        '70',
+        '1040',
+        '1.8',
+        '0.127',
+        '135.50',
+        '2024',
+      ],
+    ];
+    const fileName = 'raw-materials-template.csv';
+
+    const csv = [headers.join(','), ...sampleRows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    window.URL.revokeObjectURL(url);
+
+    toast.success('Template downloaded! Use this format for your Excel file.');
+  };
+
+  const handleCreateMaterial = () => {
+    if (!newMaterial.materialGroup || !newMaterial.material) {
+      toast.error('Material Group and Material name are required');
+      return;
+    }
+
+    const materialData: any = {
+      materialGroup: newMaterial.materialGroup,
+      material: newMaterial.material,
+      materialGrade: newMaterial.materialGrade || undefined,
+      materialType: newMaterial.materialType || undefined,
+      materialDescription: newMaterial.materialDescription || undefined,
+      regrinding: newMaterial.regrinding || undefined,
+      regrindingPercentage: newMaterial.regrindingPercentage
+        ? parseFloat(newMaterial.regrindingPercentage)
+        : undefined,
+      clampingPressureMpa: newMaterial.clampingPressureMpa
+        ? parseFloat(newMaterial.clampingPressureMpa)
+        : undefined,
+      ejectDeflectionTempC: newMaterial.ejectDeflectionTempC
+        ? parseFloat(newMaterial.ejectDeflectionTempC)
+        : undefined,
+      meltingTempC: newMaterial.meltingTempC
+        ? parseFloat(newMaterial.meltingTempC)
+        : undefined,
+      moldTempC: newMaterial.moldTempC ? parseFloat(newMaterial.moldTempC) : undefined,
+      densityKgM3: newMaterial.densityKgM3
+        ? parseFloat(newMaterial.densityKgM3)
+        : undefined,
+      specificHeatMelt: newMaterial.specificHeatMelt
+        ? parseFloat(newMaterial.specificHeatMelt)
+        : undefined,
+      thermalConductivityMelt: newMaterial.thermalConductivityMelt
+        ? parseFloat(newMaterial.thermalConductivityMelt)
+        : undefined,
+      country: newMaterial.country || undefined,
+      currency: newMaterial.currency || 'USD',
+      unitCost: newMaterial.unitCost ? parseFloat(newMaterial.unitCost) : undefined,
+
+      density: newMaterial.density ? parseFloat(newMaterial.density) : undefined,
+      ultimate_tensile_strength: newMaterial.ultimate_tensile_strength
+        ? parseFloat(newMaterial.ultimate_tensile_strength)
+        : undefined,
+      yield_tensile_strength: newMaterial.yield_tensile_strength
+        ? parseFloat(newMaterial.yield_tensile_strength)
+        : undefined,
+      shearing_strength: newMaterial.shearing_strength
+        ? parseFloat(newMaterial.shearing_strength)
+        : undefined,
+
+      astm_standard: newMaterial.astm_standard || undefined,
+      din_standard: newMaterial.din_standard || undefined,
+      en_standard: newMaterial.en_standard || undefined,
+      jis_standard: newMaterial.jis_standard || undefined,
+    };
+
+    createMutation.mutate(materialData, {
+      onSuccess: () => {
+        setCreateDialogOpen(false);
+        resetNewMaterial();
+      },
+    });
+  };
+
+  const resetNewMaterial = () => {
+    setNewMaterial({
+      materialGroup: '',
+      material: '',
+      materialGrade: '',
+      materialType: '',
+      materialDescription: '',
+      densityKgM3: '',
+      unitCost: '',
+      country: '',
+      currency: 'USD' as Currency,
+      shape: '' as MaterialShape | '',
+
+      density: '',
+      ultimate_tensile_strength: '',
+      yield_tensile_strength: '',
+      shearing_strength: '',
+
+      astm_standard: '',
+      din_standard: '',
+      en_standard: '',
+      jis_standard: '',
+
+      regrinding: '',
+      regrindingPercentage: '',
+      clampingPressureMpa: '',
+      ejectDeflectionTempC: '',
+      meltingTempC: '',
+      moldTempC: '',
+      specificHeatMelt: '',
+      thermalConductivityMelt: '',
+    });
+  };
+
+  const handleDownloadJson = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      totalInDatabase: totalCount,
+      exportedCount: rawMaterials.length,
+      materials: rawMaterials,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `raw-materials-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteMaterial = (id: string, materialName: string) => {
+    if (confirm(`Are you sure you want to delete "${materialName}"?`)) {
+      deleteMutation.mutate(id);
+    }
+  };
+
+  const handleDeleteAll = () => {
+    if (deleteConfirmText.toLowerCase() !== CONFIRM_DELETE_TEXT) {
+      toast.error(`Please type "${CONFIRM_DELETE_TEXT}" to confirm`);
+      return;
+    }
+
+    deleteAllMutation.mutate(undefined, {
+      onSuccess: () => {
+        setDeleteAllDialogOpen(false);
+        setDeleteConfirmText('');
+      },
+    });
+  };
+
+  const handleEditMaterial = (material: RawMaterial) => {
+    setEditingMaterial(material);
+    setEditDialogOpen(true);
+  };
+
+  const toggleSort = (column: string) => {
+    setSorting(column);
+  };
+
+  const SortIcon = ({ column }: { column: string }) => {
+    if (filters.sortBy !== column)
+      return <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />;
+    return (
+      <ArrowUpDown
+        className={`h-3 w-3 ml-1 ${filters.sortOrder === 'desc' ? 'rotate-180' : ''}`}
+      />
+    );
+  };
+
+  const displayMaterials = filteredMaterials;
+
+  return (
+    <div className="flex flex-col gap-4 p-2 sm:p-4 lg:p-6 animate-fade-in min-h-0">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight">Raw Materials Database</h1>
+          <p className="text-sm text-muted-foreground">
+            Material properties &amp; regional cost data
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setUploadDialogOpen(true)}>
+            <Upload className="h-3.5 w-3.5 mr-1.5" />
+            Import Excel
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={handleDownloadJson}
+            disabled={rawMaterials.length === 0}
+            title="Download all loaded materials as JSON"
+          >
+            <Download className="h-3.5 w-3.5 mr-1.5" />
+            Download JSON
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              setCreateDialogOpen(true);
+              resetNewMaterial();
+            }}
+          >
+            <Plus className="h-3.5 w-3.5 mr-1.5" />
+            Add Material
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            onClick={() => setDeleteAllDialogOpen(true)}
+            disabled={totalCount === 0}
+          >
+            <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+            Delete All
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-3">
+        <Card className="p-3 flex-1 min-w-[100px]">
+          <p className="text-[11px] text-muted-foreground uppercase tracking-wide">
+            Total
+          </p>
+          <p className="text-2xl font-bold">{totalCount}</p>
+        </Card>
+      </div>
+
+      <RawMaterialPropertiesDialog
+        materialId={propertiesMaterial?.id ?? null}
+        materialName={propertiesMaterial?.name ?? null}
+        region={costRegion}
+        inrPerUsd={inrPerUsd}
+        ownPrice={
+          propertiesMaterial
+            ? shownPrice(
+                regionCostUsd(propertiesMaterial.material),
+                costRegion,
+                inrPerUsd,
+              )
+            : null
+        }
+        onClose={() => setPropertiesMaterial(null)}
+      />
+
+      <Dialog open={uploadDialogOpen} onOpenChange={setUploadDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Upload Materials from Excel</DialogTitle>
+            <DialogDescription>
+              Select an Excel file (.xlsx, .xls) or CSV file containing raw material data
+              to import
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 pt-4">
+            <div className="rounded-lg bg-primary/10 dark:bg-primary/20 p-4 border border-primary/40 dark:border-primary/40">
+              <p className="text-sm text-primary dark:text-primary mb-2">
+                Need help with the format?
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => downloadTemplate()}
+                className="w-full"
+              >
+                <Download className="h-4 w-4 mr-2" />
+                Download Template CSV
+              </Button>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Select Excel File (.xlsx, .xls, .csv)</Label>
+              <Input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleFileSelect}
+              />
+              {selectedFile && (
+                <p className="text-sm text-muted-foreground">
+                  Selected: {selectedFile.name}
+                </p>
+              )}
+            </div>
+
+            <div className="text-xs text-muted-foreground space-y-1">
+              <p>
+                Required columns: <strong>MaterialGroup</strong>,{' '}
+                <strong>Material</strong>
+              </p>
+              <p>
+                Supports multiple column formats (e.g., "Material Group" or
+                "MaterialGroup")
+              </p>
+            </div>
+
+            <Button
+              onClick={handleUpload}
+              disabled={!selectedFile || uploadMutation.isPending}
+              className="w-full"
+            >
+              {uploadMutation.isPending ? 'Uploading...' : 'Upload'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={deleteAllDialogOpen}
+        onOpenChange={(open) => {
+          setDeleteAllDialogOpen(open);
+          if (!open) setDeleteConfirmText('');
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-5 w-5 text-red-600" />
+              Delete All Materials?
+            </DialogTitle>
+            <DialogDescription>
+              This action cannot be undone. This will permanently delete all {totalCount}{' '}
+              raw material(s) from your database.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 pt-4">
+            <div className="rounded-lg bg-red-50 dark:bg-red-950/20 p-4 border border-red-200 dark:border-red-900">
+              <p className="text-sm text-red-900 dark:text-red-100 font-semibold">
+                <AlertTriangle className="mr-1 inline h-4 w-4 align-[-3px]" /> Warning:
+                This will delete all {totalCount} materials
+              </p>
+              <p className="text-xs text-red-800 dark:text-red-200 mt-1">
+                All material data will be permanently removed from the database.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="delete-confirm" className="text-sm font-medium">
+                Type <span className="font-mono font-bold text-red-600">delete</span> to
+                confirm:
+              </Label>
+              <Input
+                id="delete-confirm"
+                type="text"
+                placeholder="Type 'delete' to confirm"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setDeleteAllDialogOpen(false)}
+                className="flex-1"
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={handleDeleteAll}
+                disabled={
+                  deleteAllMutation.isPending ||
+                  deleteConfirmText.toLowerCase() !== CONFIRM_DELETE_TEXT
+                }
+                className="flex-1"
+              >
+                {deleteAllMutation.isPending ? 'Deleting...' : 'Delete All Materials'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
+        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Add New Material</DialogTitle>
+            <DialogDescription>
+              Create a new raw material entry with complete specifications
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-6 pt-4">
+            <div className="space-y-4 p-4 bg-secondary/30 rounded-lg">
+              <h3 className="text-sm font-semibold text-foreground">
+                Material Identification
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Material Group *</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., Plastic & Rubber, Ferrous & Non-Ferrous"
+                    value={newMaterial.materialGroup}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, materialGroup: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Material *</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., ABS, PC, PE, 100Cr6, AISI 1045"
+                    value={newMaterial.material}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, material: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Grade</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., General Purpose, 1.3505"
+                    value={newMaterial.materialGrade}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, materialGrade: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Type</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., Carbon Steel, Stainless Steel"
+                    value={newMaterial.materialType}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, materialType: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2 md:col-span-2">
+                  <label className="text-sm font-medium">Description</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., High Carbon Bearing steel"
+                    value={newMaterial.materialDescription}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        materialDescription: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-4 bg-secondary/30 rounded-lg">
+              <h3 className="text-sm font-semibold text-foreground">
+                Material Properties
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Country</label>
+                  <Select
+                    value={newMaterial.country || ''}
+                    onValueChange={(value) => {
+                      const country = value as Country;
+                      const defaultCurrency = getCurrencyForCountry(country);
+                      setNewMaterial({
+                        ...newMaterial,
+                        country,
+                        currency: defaultCurrency,
+                      });
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select country" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(COUNTRY_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Shape</label>
+                  <Select
+                    value={newMaterial.shape || ''}
+                    onValueChange={(value) =>
+                      setNewMaterial({ ...newMaterial, shape: value as MaterialShape })
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select shape" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(MATERIAL_SHAPE_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-4 bg-primary/30 dark:bg-primary/30 rounded-lg border border-primary/40 dark:border-primary/40">
+              <h3 className="text-sm font-semibold text-primary dark:text-primary">
+                Processing Parameters
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Regrinding</label>
+                  <select
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                    value={newMaterial.regrinding}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, regrinding: e.target.value })
+                    }
+                  >
+                    <option value="">Select...</option>
+                    <option value="Yes">Yes</option>
+                    <option value="No">No</option>
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Regrinding Percentage (%)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    placeholder="e.g., 10.0"
+                    value={newMaterial.regrindingPercentage}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        regrindingPercentage: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Clamping Pressure (MPa)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.1"
+                    placeholder="e.g., 49.4"
+                    value={newMaterial.clampingPressureMpa}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        clampingPressureMpa: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">
+                    Eject Deflection Temp (°C)
+                  </label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 85"
+                    value={newMaterial.ejectDeflectionTempC}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        ejectDeflectionTempC: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Melting Temp (°C)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 240"
+                    value={newMaterial.meltingTempC}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, meltingTempC: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Mold Temp (°C)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 70"
+                    value={newMaterial.moldTempC}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, moldTempC: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Density (kg/m³)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    placeholder="e.g., 1050"
+                    value={newMaterial.densityKgM3}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, densityKgM3: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Specific Heat (J/g·°C)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.001"
+                    placeholder="e.g., 1.800"
+                    value={newMaterial.specificHeatMelt}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, specificHeatMelt: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">
+                    Thermal Conductivity (W/m·°C)
+                  </label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.001"
+                    placeholder="e.g., 0.127"
+                    value={newMaterial.thermalConductivityMelt}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        thermalConductivityMelt: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-4 bg-primary/30 dark:bg-primary/30 rounded-lg border border-primary/40 dark:border-primary/40">
+              <h3 className="text-sm font-semibold text-primary dark:text-primary">
+                Mechanical Properties
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Density (g/cm³)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.01"
+                    placeholder="e.g., 7.80"
+                    value={newMaterial.density}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, density: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">
+                    Ultimate Tensile Strength (MPa)
+                  </label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 1470"
+                    value={newMaterial.ultimate_tensile_strength}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        ultimate_tensile_strength: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">
+                    Yield Tensile Strength (MPa)
+                  </label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 1130"
+                    value={newMaterial.yield_tensile_strength}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        yield_tensile_strength: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Shearing Strength (MPa)</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="1"
+                    placeholder="e.g., 850"
+                    value={newMaterial.shearing_strength}
+                    onChange={(e) =>
+                      setNewMaterial({
+                        ...newMaterial,
+                        shearing_strength: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-4 bg-primary/30 dark:bg-primary/30 rounded-lg border border-primary/40 dark:border-primary/40">
+              <h3 className="text-sm font-semibold text-primary dark:text-primary">
+                Material Standards
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">ASTM Standard</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., ASTM A295"
+                    value={newMaterial.astm_standard}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, astm_standard: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">DIN Standard</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., DIN 1.3505"
+                    value={newMaterial.din_standard}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, din_standard: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">EN Standard</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., EN 10088-2"
+                    value={newMaterial.en_standard}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, en_standard: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">JIS Standard</label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    placeholder="e.g., SUJ2"
+                    value={newMaterial.jis_standard}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, jis_standard: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-4 bg-secondary/30 rounded-lg">
+              <h3 className="text-sm font-semibold text-foreground">Cost Information</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">
+                    Unit Cost ({CURRENCY_SYMBOLS[newMaterial.currency] || '$'})
+                  </label>
+                  <input
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    type="number"
+                    step="0.01"
+                    placeholder="e.g., 135.00"
+                    value={newMaterial.unitCost}
+                    onChange={(e) =>
+                      setNewMaterial({ ...newMaterial, unitCost: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex gap-2 sticky bottom-0 bg-background pt-4 border-t">
+              <Button
+                variant="outline"
+                onClick={() => setCreateDialogOpen(false)}
+                className="flex-1"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleCreateMaterial}
+                disabled={createMutation.isPending}
+                className="flex-1"
+              >
+                {createMutation.isPending ? 'Creating...' : 'Create Material'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <div className="flex flex-col sm:flex-row gap-2">
+        <div className="relative flex-1 min-w-0">
+          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
+          <Input
+            placeholder="Search materials…"
+            value={filters.search || ''}
+            onChange={(e) => setSearch(e.target.value)}
+            className="pl-8 h-9 text-sm"
+          />
+        </div>
+
+        {(filterOptions?.materialGroups?.length ?? 0) > 0 && (
+          <Select
+            value={filters.materialGroup || 'all'}
+            onValueChange={(v) => setMaterialGroup(v === 'all' ? undefined : v)}
+          >
+            <SelectTrigger className="h-9 w-[170px] text-xs">
+              <SelectValue placeholder="All Groups" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all" className="text-xs">
+                All Groups
+              </SelectItem>
+              {filterOptions!.materialGroups.map((g) => (
+                <SelectItem key={g} value={g} className="text-xs">
+                  {g}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+
+        {(filterOptions?.materialClasses.length ?? 0) > 0 && (
+          <Select
+            value={filters.materialClass ?? 'all'}
+            onValueChange={(v) => {
+              setMaterialClass(v === 'all' ? undefined : v);
+            }}
+          >
+            <SelectTrigger className="h-9 w-[160px] text-xs" aria-label="Material class">
+              <SelectValue placeholder="All Classes" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all" className="text-xs">
+                All Classes
+              </SelectItem>
+              {filterOptions?.materialClasses.map((c) => (
+                <SelectItem key={c} value={c} className="text-xs">
+                  {c}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs text-muted-foreground whitespace-nowrap">
+            Cost region:
+          </span>
+          <Select
+            value={costRegion}
+            onValueChange={(v) => setCostRegion(v as CostRegion)}
+          >
+            <SelectTrigger className="h-9 w-[110px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(COST_REGION_LABELS).map(([k, label]) => (
+                <SelectItem key={k} value={k} className="text-xs">
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between text-xs text-muted-foreground px-0.5">
+        <span>
+          Showing <strong>{displayMaterials.length}</strong> of{' '}
+          <strong>{totalCount}</strong> materials
+        </span>
+        {filters.search && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 text-xs px-2"
+            onClick={() => clearFilters()}
+          >
+            Clear filters
+          </Button>
+        )}
+      </div>
+
+      <StockPricesCard region={costRegion} inrPerUsd={inrPerUsd} />
+
+      <Card>
+        <Table
+          wrapperClassName="overflow-x-auto overflow-y-auto max-h-[calc(100vh-380px)]"
+          className="min-w-0 w-full"
+        >
+          <TableHeader className="sticky top-0 z-30">
+            <TableRow className="bg-card hover:bg-card border-b-2 border-border">
+              <TableHead
+                className="cursor-pointer h-10 px-2 text-xs"
+                onClick={() => toggleSort('material_type')}
+              >
+                <div className="flex items-center font-semibold">
+                  Material
+                  <SortIcon column="material_type" />
+                </div>
+              </TableHead>
+              <TableHead
+                className="cursor-pointer h-10 px-2 text-xs"
+                onClick={() => toggleSort('material')}
+              >
+                <div className="flex items-center font-semibold">
+                  Name
+                  <SortIcon column="material" />
+                </div>
+              </TableHead>
+              <TableHead className="h-10 px-2 text-xs">Source name</TableHead>
+              <TableHead className="h-10 px-2 text-xs">Grade</TableHead>
+              <TableHead className="h-10 px-2 text-xs">Class</TableHead>
+              <TableHead className="h-10 px-2 text-xs">Process group</TableHead>
+              <TableHead className="h-10 px-2 text-xs text-right">
+                Stock prices ({COST_REGION_LABELS[costRegion]})
+              </TableHead>
+              <TableHead className="h-10 px-2 text-xs text-right">
+                Cost per kg ({COST_REGION_LABELS[costRegion]})
+              </TableHead>
+              <TableHead className="h-10 px-2 text-xs text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+
+          <TableBody>
+            {isLoading ? (
+              <TableRow>
+                <TableCell colSpan={9} className="p-0">
+                  <TableSkeleton rows={6} columns={6} label="Loading materials…" />
+                </TableCell>
+              </TableRow>
+            ) : displayMaterials.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={9} className="p-0">
+                  <EmptyState
+                    icon={FileSpreadsheet}
+                    title="No materials found"
+                    description="Upload an Excel file to get started."
+                  >
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setUploadDialogOpen(true)}
+                    >
+                      <Upload className="h-3.5 w-3.5 mr-1.5" /> Import Excel
+                    </Button>
+                  </EmptyState>
+                </TableCell>
+              </TableRow>
+            ) : (
+              displayMaterials.map((material) => (
+                <TableRow
+                  key={material.id}
+                  className="hover:bg-secondary/30 border-b border-border/50"
+                >
+                  <TableCell className="px-2 py-2 text-xs">
+                    {material.materialType ?? '—'}
+                  </TableCell>
+                  <TableCell className="px-2 py-2 text-xs font-medium">
+                    {material.materialGrade || material.material}
+                  </TableCell>
+                  <TableCell className="px-2 py-2 text-xs">{material.material}</TableCell>
+                  <TableCell className="px-2 py-2 text-xs">
+                    {material.description ?? '—'}
+                  </TableCell>
+                  <TableCell
+                    className="px-2 py-2 text-xs"
+                    title={
+                      material.materialClass
+                        ? undefined
+                        : 'No class on file for this material type'
+                    }
+                  >
+                    {material.materialClass ?? '—'}
+                  </TableCell>
+                  <TableCell className="px-2 py-2 text-xs">
+                    <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+                      {material.materialGroup ?? '—'}
+                    </Badge>
+                  </TableCell>
+                  <TableCell
+                    className="px-2 py-2 text-right text-xs font-mono whitespace-nowrap"
+                    title={
+                      stockLocation
+                        ? undefined
+                        : `Stock-form prices are kept for India and the USA only; a part made in ${COST_REGION_LABELS[costRegion]} is costed on the material's own price.`
+                    }
+                  >
+                    {stockLocation ? (
+                      <>
+                        {material.stockFormsPriced ?? 0} of{' '}
+                        {stockForms?.forms.length ?? '—'}
+                      </>
+                    ) : (
+                      '—'
+                    )}
+                  </TableCell>
+                  <TableCell className="px-2 py-2 text-right text-xs font-mono font-semibold whitespace-nowrap">
+                    {renderCostDisplay(material)}
+                  </TableCell>
+                  <TableCell className="px-2 py-2 text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() =>
+                          setPropertiesMaterial({
+                            id: material.id,
+                            name: material.material,
+                            material,
+                          })
+                        }
+                      >
+                        Properties
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => handleEditMaterial(material)}
+                        className="h-7 w-7 text-primary hover:text-primary hover:bg-primary/10"
+                        title="Edit"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() =>
+                          handleDeleteMaterial(material.id, material.material)
+                        }
+                        disabled={deleteMutation.isPending}
+                        className="h-7 w-7 text-red-600 hover:text-red-700 hover:bg-red-50"
+                        title="Delete"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+
+        {totalCount > 0 && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-t text-xs text-muted-foreground">
+            <span>
+              {(currentPage - 1) * pageSize + 1}–
+              {Math.min(currentPage * pageSize, totalCount)} of {totalCount}
+            </span>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={currentPage <= 1}
+                onClick={() => setPagination(currentPage - 1)}
+              >
+                Previous
+              </Button>
+              <span className="px-2">
+                Page {currentPage} of {Math.max(1, Math.ceil(totalCount / pageSize))}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={currentPage * pageSize >= totalCount}
+                onClick={() => setPagination(currentPage + 1)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Edit Material</DialogTitle>
+            <DialogDescription>Update the raw material specifications</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-6 pt-4">
+            {editingMaterial && (
+              <RawMaterialEditForm
+                materialId={editingMaterial.id}
+                onClose={() => {
+                  setEditDialogOpen(false);
+                }}
+              />
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
